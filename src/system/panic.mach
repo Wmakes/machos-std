@@ -249,6 +249,23 @@ $or ($mach.build.sys == $mach.sys.uefi) {
         for {}
     }
 }
+$or ($mach.build.sys == $mach.sys.freestanding && $mach.build.platform == "machos") {
+    #[noreturn]
+    pub fun panic_sink(msg: *u8, len: usize) {
+        #[noreturn]
+        asm x86-64 {
+            mov eax, 2
+            mov edi, 2
+            mov rsi, {msg}
+            mov rdx, {len}
+            syscall
+            xor eax, eax
+            mov edi, 255
+            syscall
+            ud2
+        }
+    }
+}
 $or ($mach.build.sys == $mach.sys.freestanding) {
     # the sink the program installed, or nil for none
     var installed: fun(*u8, usize);

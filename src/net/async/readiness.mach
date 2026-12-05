@@ -10,6 +10,9 @@ $if ($mach.build.sys == $mach.sys.linux) {
 $or ($mach.build.sys == $mach.sys.darwin) {
     use sys: std.system.os.darwin;
 }
+$or ($mach.build.sys == $mach.sys.freestanding && $mach.build.platform == "machos") {
+    use sys: std.system.os.machos;
+}
 $or {
     $error("std.net.async.readiness: requires linux or darwin target");
 }

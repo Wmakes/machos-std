@@ -43,6 +43,9 @@ $if (capability.HAS_CLOCK && capability.HAS_IO_QUEUE && capability.HAS_PAGES) {
     $or ($mach.build.sys == $mach.sys.windows) {
         use native_os: std.system.os.windows;
     }
+    $or ($mach.build.sys == $mach.sys.freestanding && $mach.build.platform == "machos") {
+        use native_os: std.system.os.machos;
+    }
     $or {
         $error("std.io.runtime: unsupported target");
     }

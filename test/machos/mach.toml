@@ -1,0 +1,41 @@
+[project]
+id = "machos_probe"
+version = "0.1.0"
+mach = "^7.7"
+src = "src"
+work = "out/{target.name}/{profile.name}"
+
+[target.machos]
+arch = "x86_64"
+sys = "freestanding"
+abi = "sysv64"
+isa = "x86-64"
+of = "elf"
+base = 0x400000
+platform = "machos"
+
+[profile.debug]
+default = true
+optimize = false
+debug = true
+simd = "scalarize"
+
+[profile.release]
+optimize = true
+debug = false
+simd = "scalarize"
+
+[artifact.probe]
+kind = "bin"
+entry = "main.mach"
+out = "{project.work}/probe"
+targets = ["machos"]
+
+[dep.std]
+path = "../.."
+
+[artifact.runner]
+kind = "bin"
+entry = "runner.mach"
+out = "{project.work}/runner"
+targets = ["machos"]

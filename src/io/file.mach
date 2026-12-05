@@ -12,7 +12,7 @@ use std.types.path.Path;
 use std.types.result.res;
 use std.types.size.usize;
 
-$if ($mach.build.sys == $mach.sys.linux || $mach.build.sys == $mach.sys.darwin || $mach.build.sys == $mach.sys.wasi) {
+$if ($mach.build.sys == $mach.sys.linux || $mach.build.sys == $mach.sys.darwin || $mach.build.sys == $mach.sys.wasi || ($mach.build.sys == $mach.sys.freestanding && $mach.build.platform == "machos")) {
     use platform: std.io.file.posix;
 }
 $or ($mach.build.sys == $mach.sys.windows) {

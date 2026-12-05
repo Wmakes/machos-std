@@ -61,6 +61,7 @@ $if (capability.HAS_FILES && capability.HAS_PROCESS && capability.HAS_SOCKETS) {
     $if ($mach.build.sys == $mach.sys.linux || $mach.build.sys == $mach.sys.darwin) {
         use impl: std.net.local.unix;
     }
+    $or ($mach.build.sys == $mach.sys.freestanding && $mach.build.platform == "machos") { use impl: std.net.local.machos; }
     $or ($mach.build.sys == $mach.sys.windows) {
         use impl: std.net.local.windows;
     }

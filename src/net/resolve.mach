@@ -85,7 +85,7 @@ $if (capability.HAS_CLOCK && capability.HAS_THREADS) {
     fwd types.Completion;
     fwd types.AdapterFun;
 
-    $if ($mach.build.sys == $mach.sys.linux) {
+    $if ($mach.build.sys == $mach.sys.linux || capability.MACHOS) {
         use target:        std.net.resolve.linux;
         #[testing]
         use service_names: std.net.resolve.service;

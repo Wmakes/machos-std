@@ -5,6 +5,7 @@
 $if ($mach.build.sys == $mach.sys.linux) {
     use native: std.system.os.linux;
 }
+$or ($mach.build.sys == $mach.sys.freestanding && $mach.build.platform == "machos") { use native: std.system.os.machos; }
 $or ($mach.build.sys == $mach.sys.darwin) {
     use native: std.system.os.darwin;
 }
@@ -24,7 +25,10 @@ use std.net.async.readiness;
 use std.net.async.types;
 use std.net.local.endpoint;
 use local_types: std.net.local.types;
-use local_impl:  std.net.local.unix;
+
+$if ($mach.build.sys == $mach.sys.freestanding && $mach.build.platform == "machos") { use local_impl: std.net.local.machos; }
+$or                                                                                 { use local_impl: std.net.local.unix; }
+
 use std.sync.mutex;
 use std.system.os;
 use std.system.os.shared;

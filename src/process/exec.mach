@@ -40,6 +40,8 @@ use std.chrono.duration;
 use tm: std.chrono.time;
 use std.system.capability;
 
+$if (capability.MACHOS) { use std.system.os.machos; }
+
 $if (capability.HAS_CLOCK && capability.HAS_FILES && capability.HAS_PROCESS && capability.HAS_THREADS) {
     #[testing]
     use std.allocator.page;
@@ -527,6 +529,10 @@ pub fun spawn_with_options(pathname: str, argv: **u8, envp: os.Environment, opti
         val pid: i64 = darwin.spawn_redirected_in_grouped(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd);
         ret spawned(pid, pid);
     }
+    $or (capability.MACHOS) {
+        val machos_pid: i64 = machos.spawn_redirected_in_grouped(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd);
+        ret spawned(machos_pid, machos_pid);
+    }
     $or ($mach.build.sys == $mach.sys.windows) {
         var job: isize = 0;
         val pid: i64   = windows.spawn_redirected_in_grouped(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, ?job);
@@ -595,6 +601,10 @@ pub fun spawn_native_with_options(pathname: *Unit, argv: **Unit, envp: os.Native
     $or ($mach.build.sys == $mach.sys.darwin) {
         val pid: i64 = darwin.spawn_redirected_in_grouped_native(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd);
         ret spawned(pid, pid);
+    }
+    $or (capability.MACHOS) {
+        val machos_pid: i64 = machos.spawn_redirected_in_grouped_native(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd);
+        ret spawned(machos_pid, machos_pid);
     }
     $or ($mach.build.sys == $mach.sys.windows) {
         var job: isize = 0;
@@ -772,6 +782,7 @@ pub fun terminate_group(child: Child) err[Error] {
     $or ($mach.build.sys == $mach.sys.windows) {
         ret terminated(windows.terminate_group(child.pgid), child);
     }
+    $or (capability.MACHOS) { ret terminated(machos.terminate_group(child.pgid), child); }
     $or {
         ret err[Error].err{Error.unsupported{}};
     }

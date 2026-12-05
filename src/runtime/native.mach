@@ -26,6 +26,7 @@ $or ($mach.build.sys == $mach.sys.darwin) {
 $or ($mach.build.sys == $mach.sys.windows) {
     use rt: std.runtime.windows;
 }
+$or ($mach.build.sys == $mach.sys.freestanding && $mach.build.platform == "machos") { use rt: std.runtime.machos; }
 $or ($mach.build.sys == $mach.sys.wasi) {
     use rt: std.runtime.wasi;
 }

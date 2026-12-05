@@ -1,0 +1,135 @@
+# Integration checks run on an existing MachOS image, independent of its compiler.
+use std.runtime;
+use std.crypto.rand;
+use std.filesystem;
+use io_error: std.io.error;
+use std.memory.secret;
+use std.net.ip;
+use std.net.local.endpoint;
+use std.net.udp;
+use std.print;
+use std.process.env;
+use std.process.exec;
+use std.runtime.native;
+use std.sync.atomic;
+use std.sync.thread;
+use std.system.os;
+use std.types.bool.bool;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+
+var failed:       i64;
+var completed:    i64;
+#[thread]
+#[align(64)]
+var thread_value: u64 = 123;
+#[thread]
+var thread_zero:  u64;
+
+fun check(name: str, ok: bool) {
+    if (ok) { print.printlnf("ok {}", name); }
+    or {
+        print.printlnf("FAIL {}", name);
+        failed = failed + 1;
+    }
+}
+
+fun worker(context: *u8) {
+    if (thread_value != 123 || thread_zero != 0) {
+        atomic.store(?completed, -1);
+        ret;
+    }
+    thread_value = 456;
+    thread_zero  = 1;
+    atomic.store(?completed, 1);
+}
+
+#[symbol("main")]
+fun main(argc: i64, argv: **u8) i64 {
+    check("args", argc == 3 && str_equals(argv[1], "one") && str_equals(argv[2], "two"));
+    val a: native.Args = native.args();
+    check("native_args", a.count == argc::usize && a.argv == argv);
+    var home: [512]u8;
+    val got:  res[opt[usize], env.EnvError] = env.get("HOME", ?home[0], 512);
+    check("environment", sel got.ok);
+    val path:  str                     = "/tmp/mach7-std-probe";
+    val wrote: err[filesystem.FsError] = filesystem.write_bytes(path, "mach7", 5, 0o600);
+    check("write", sel wrote.ok);
+    val opened: res[filesystem.File, io_error.Error] = filesystem.open(path);
+    check("open", sel opened.ok);
+    if (sel opened.ok) {
+        var file: filesystem.File            = opened.ok;
+        var data: [6]u8;
+        val read: res[usize, io_error.Error] = filesystem.read(file, ?data[0], 5);
+        check("read", sel read.ok && read.ok == 5 && str_equals(?data[0], "mach7"));
+        val closed: err[io_error.Error] = filesystem.close(?file);
+        check("close", sel closed.ok);
+    }
+    val removed: err[io_error.Error] = filesystem.remove_file(path);
+    check("remove", sel removed.ok);
+    var random:  [32]u8;
+    val entropy: err[io_error.Error] = rand.fill(?random[0], 32);
+    check("entropy", sel entropy.ok);
+    check("tls_main", thread_value == 123 && thread_zero == 0);
+    thread_value = 789;
+    var t:       thread.Thread;
+    val started: err[thread.ThreadError] = thread.spawn_with(worker, nil, ?t);
+    check("thread_spawn", sel started.ok);
+    if (sel started.ok) {
+        val joined: err[thread.ThreadError] = thread.join(?t);
+        check("thread_join", sel joined.ok && atomic.load(?completed) == 1);
+    }
+    check("tls_isolated", thread_value == 789 && thread_zero == 0);
+    var args: [2]*u8;
+    args[0] = "/bin/true";
+    val child: res[exec.Child, exec.Error] = exec.spawn("/bin/true", ?args[0], os.Environment.inherit{});
+    check("spawn", sel child.ok);
+    if (sel child.ok) {
+        val waited: res[exec.ExitStatus, exec.Error] = exec.wait(child.ok);
+        check("wait", sel waited.ok);
+    }
+
+    var queue:      os.IoQueue;
+    val made_queue: i64 = os.io_queue_create(?queue);
+    check("queue_create", made_queue == 0);
+    if (made_queue == 0) {
+        check("queue_wake", os.io_queue_wake(?queue) == 0);
+        check("queue_coalesce", os.io_queue_wake(?queue) == 0);
+        check("queue_wait", os.io_queue_wait(?queue, 0) == 1);
+        check("queue_empty", os.io_queue_wait(?queue, 0) == 0);
+        check("queue_close", os.io_queue_close(?queue) == 0);
+    }
+    val bound: res[udp.Socket, io_error.Error] = udp.bind(ip.endpoint(127, 0, 0, 1, 0));
+    check("udp_bind", sel bound.ok);
+    if (sel bound.ok) {
+        var socket: udp.Socket                       = bound.ok;
+        val own:    res[ip.Endpoint, io_error.Error] = udp.local_endpoint(?socket);
+        check("udp_endpoint", sel own.ok);
+        if (sel own.ok) {
+            val sent: res[usize, io_error.Error] = udp.send_to(?socket, "ping", 4, own.ok);
+            check("udp_send", sel sent.ok && sent.ok == 4);
+            udp.socket_set_recv_timeout(?socket, 1000);
+            var source:   ip.Endpoint;
+            var bytes:    [5]u8;
+            val received: res[usize, io_error.Error] = udp.recv_from(?socket, ?bytes[0], 4, ?source);
+            check("udp_recv", sel received.ok && received.ok == 4 && str_equals(?bytes[0], "ping"));
+        }
+        udp.socket_close(?socket);
+    }
+    secret.accept_unlocked();
+    var welded:    *^u8                = nil;
+    val allocated: err[io_error.Error] = secret.allocate(32, ?welded);
+    check("secret_allocate", sel allocated.ok);
+    if (sel allocated.ok) {
+        val freed: err[io_error.Error] = secret.deallocate(welded, 32);
+        check("secret_free", sel freed.ok);
+    }
+    val local: endpoint.Capabilities = endpoint.capabilities();
+    check("local_unsupported", !local.stream);
+    print.printlnf("mach7-std: {} failures", failed);
+    ret failed;
+}

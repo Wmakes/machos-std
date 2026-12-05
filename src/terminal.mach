@@ -40,6 +40,9 @@ $if (capability.HAS_TERMINAL) {
     $or ($mach.build.sys == $mach.sys.windows) {
         use impl: std.terminal.windows;
     }
+    $or ($mach.build.sys == $mach.sys.freestanding && $mach.build.platform == "machos") {
+        use impl: std.terminal.machos;
+    }
     $or {
         $error("std.terminal: unsupported target");
     }

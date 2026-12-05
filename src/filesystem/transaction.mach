@@ -82,8 +82,9 @@ fwd identities.Identity;
 fwd identities.METADATA_ONLY;
 fwd identities.READ_AUTHORIZED;
 
-$if ($mach.build.sys == $mach.sys.linux)  { use nofollow_os: std.system.os.linux; }
-$or ($mach.build.sys == $mach.sys.darwin) { use nofollow_os: std.system.os.darwin; }
+$if ($mach.build.sys == $mach.sys.linux)                                            { use nofollow_os: std.system.os.linux; }
+$or ($mach.build.sys == $mach.sys.darwin)                                           { use nofollow_os: std.system.os.darwin; }
+$or ($mach.build.sys == $mach.sys.freestanding && $mach.build.platform == "machos") { use nofollow_os: std.system.os.machos; }
 
 #[testing]
 use std.collections.slice.Slice;

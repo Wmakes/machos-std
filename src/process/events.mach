@@ -24,6 +24,7 @@ $if (capability.HAS_IO_QUEUE && capability.HAS_PROCESS) {
         use std.system.os.linux;
         use native_os: std.system.os.linux;
     }
+    $or ($mach.build.sys == $mach.sys.freestanding && $mach.build.platform == "machos") { use native_os: std.system.os.machos; }
     $or ($mach.build.sys == $mach.sys.darwin) {
         use native_os: std.system.os.darwin;
         use std.system.os.darwin.libsystem;
@@ -243,6 +244,7 @@ fun native_install() i64 {
         }
         ret 0;
     }
+    $or (capability.MACHOS) { ret native_os.ENOTSUP; }
     $or {
         if (SetConsoleCtrlHandler(native_event::usize, 1) == 0) { ret windows.last_error(); }
         ret 0;
@@ -279,6 +281,7 @@ fun native_restore() i64 {
         }
         ret result;
     }
+    $or (capability.MACHOS) { ret native_os.ENOTSUP; }
     $or {
         if (SetConsoleCtrlHandler(native_event::usize, 0) == 0) { ret windows.last_error(); }
         ret 0;

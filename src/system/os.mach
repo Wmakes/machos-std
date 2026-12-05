@@ -19,13 +19,17 @@ use std.types.string.str;
 #[testing]
 use std.types.string.str_len;
 
-use io_error:   std.io.error;
-use io_handle:  std.io.handle;
+use io_error:  std.io.error;
+use io_handle: std.io.handle;
+use std.system.capability;
 use identities: std.system.file_identity;
 use std.system.os.shared;
 
 $if ($mach.build.sys == $mach.sys.linux) {
     use impl: std.system.os.linux;
+}
+$or (capability.MACHOS) {
+    use impl: std.system.os.machos;
 }
 $or ($mach.build.sys == $mach.sys.darwin) {
     use impl: std.system.os.darwin;
@@ -40,7 +44,6 @@ $or {
     $error("std.system.os needs a linux, darwin, windows or wasi target");
 }
 
-use std.system.capability;
 use secret_os: std.system.os.secret;
 use std.system.panic;
 

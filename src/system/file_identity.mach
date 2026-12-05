@@ -15,6 +15,7 @@ pub val READ_AUTHORIZED: Access = 1;
 pub val LINUX_LOCAL:   u8 = 1;
 pub val DARWIN_LOCAL:  u8 = 2;
 pub val WINDOWS_LOCAL: u8 = 3;
+pub val MACHOS_LOCAL:  u8 = 6;
 pub val WASI_LOCAL:    u8 = 4;
 # a windows volume with no stable file id, such as fat or exfat: the volume
 # serial and the 64-bit file index, which names the file's directory entry
@@ -35,7 +36,7 @@ pub rec Identity {
 fun valid(value: *Identity) bool {
     val backend: u8 = value.representation[0];
     if (backend != LINUX_LOCAL && backend != DARWIN_LOCAL && backend != WINDOWS_LOCAL && backend != WASI_LOCAL
-        && backend != WINDOWS_ENTRY) { ret false; }
+        && backend != WINDOWS_ENTRY && backend != MACHOS_LOCAL) { ret false; }
     var i: usize = 1;
     for (i < 17) {
         if (value.representation[i] != 0) { ret false; }

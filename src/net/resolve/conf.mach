@@ -15,6 +15,11 @@ use std.types.string.str;
 use std.types.string.str_equals;
 use std.types.string.str_len;
 
+use std.system.capability;
+
+$if (capability.MACHOS) { val RESOLV_CONF: str = "/proc/net/resolv.conf"; }
+$or                     { val RESOLV_CONF: str = "/etc/resolv.conf"; }
+
 pub val DNS_PORT:        u16   = 53;
 pub val MAX_NAMESERVERS: usize = 3;
 pub val MAX_SEARCH:      usize = 6;
@@ -243,7 +248,7 @@ pub fun finish(config: *Config) {
 pub fun load(config: *Config) err[io_error.Error] {
     defaults(config);
     var reader:     lines.Reader;
-    val err_opened: err[io_error.Error] = lines.open(?reader, "/etc/resolv.conf");
+    val err_opened: err[io_error.Error] = lines.open(?reader, RESOLV_CONF);
     if (sel err_opened.err) {
         finish(config);
         if (err_opened.err.kind == io_error.NOT_FOUND) { ret err[io_error.Error].ok{}; }

@@ -9,6 +9,9 @@ $if ($mach.build.sys == $mach.sys.linux) {
 $or ($mach.build.sys == $mach.sys.darwin) {
     use codes: std.system.os.darwin.shared;
 }
+$or ($mach.build.sys == $mach.sys.freestanding && $mach.build.platform == "machos") {
+    use codes: std.system.os.machos;
+}
 $or ($mach.build.sys == $mach.sys.windows) {
     use codes: std.system.os.windows.shared;
 }
