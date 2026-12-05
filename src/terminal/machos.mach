@@ -18,10 +18,10 @@ use std.types.size.isize;
 use std.types.size.usize;
 
 use io_error: std.io.error;
-use terr:     std.terminal.error;
-use std.terminal.key;
 use std.system.os;
-use sys: std.system.os.machos;
+use sys:  std.system.os.machos;
+use terr: std.terminal.error;
+use std.terminal.key;
 
 val SYS_TCGETATTR: usize = 28;
 val SYS_TCSETATTR: usize = 29;
@@ -53,7 +53,7 @@ fun tcsetattr(fd: i32, t: *Termios) i64 {
 # ---
 # ret: ok, or the native refusal
 pub fun flush_input() terr.Operation {
-    var t: Termios;
+    var t:   Termios;
     val got: i64 = tcgetattr(sys.STDIN_FD, ?t);
     if (got < 0) { ret terr.Operation.err{terr.TermError.native{os.error(got, io_error.OP_OPTION)}}; }
     var nowait: Termios = t;
@@ -140,7 +140,12 @@ pub fun raw(h: usize) i64 {
 pub fun restore(h: usize) i64 {
     var t: Termios;
     t.lflag = ISIG | ICANON | ECHO;
-    t.rows = 0;
-    t.cols = 0;
+    t.rows  = 0;
+    t.cols  = 0;
     ret tcsetattr(h::isize::i32, ?t);
+}
+
+pub fun is_terminal(handle: usize) bool {
+    var t: Termios;
+    ret tcgetattr(handle::isize::i32, ?t) == 0;
 }

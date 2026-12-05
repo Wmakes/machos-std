@@ -7,6 +7,103 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.5.0] - 2026-12-01
+
+### Added
+
+- `std.sync.thread` has a portable `Priority` (`normal`, `background`), a `priority` field on `Config` that a started thread applies before its entry runs, and `set_current_priority` and `current_priority` for the calling thread, whoever started it. A background thread yields to every normal thread and still runs whenever a CPU would otherwise idle: linux nice 10 through `setpriority` on the thread's id, darwin qos utility and windows below normal. A zeroed or `config_default` config is `normal` and leaves the thread where the system starts it, so existing callers are unchanged. `worker_pool.make_with_config` passes the priority to every worker. The OS contract gains `thread_priority` and `set_thread_priority` (#1190).
+
+## [10.4.0] - 2026-12-01
+
+### Added
+
+- `std.math.float` declares mirl's float operations for `f32` and `f64` as `#[intrinsic("mirl", "ir", ...)]`: `sqrt`, `floor`, `ceil`, `trunc`, `round_even` (to nearest, ties to even), `abs`, `copysign`, `fma` (one rounding), `minimum` and `maximum` (IEEE 754 minimum and maximum, a nan when either operand is one) and `minimum_number` and `maximum_number` (the other operand when exactly one is a nan), as `sqrt_f64`, `floor_f32` and so on. Each call is the target's instruction where it has one (#1186).
+- `std.simd.floats` declares the same twelve lanewise on `f32x4` and `f64x2` (#1186).
+
+### Changed
+
+- **Breaking:** std requires mach 7.7 (`mach = "^7.7"`) and no longer builds with mach 7.3 through 7.6, since mach 7.7 is the first to admit the float operations as intrinsics (#1186).
+- `sqrt_f32` is mirl's square root in place of a bit-seed estimate and five Newton steps, so it gives the IEEE square root, -0 for -0 and a nan for a negative argument. `rsqrt_f32` divides 1 by it, and `asin_f32` and `acos_f32` take the `f64` square root (#1186).
+
+## [10.3.0] - 2026-11-28
+
+### Changed
+
+- **Breaking:** std requires mach 7.3 (`mach = "^7.3"`) and no longer builds with mach 7.0 through 7.2. `std.math.bits` `popcount`, `clz`, `ctz` and `byte_swap` are mirl's own operations, `#[intrinsic("mirl", "ir", ...)]`, which mach 7.3 is the first to compile. Each call is the target's instruction where it has one, as `popcnt`, `lzcnt`, `tzcnt` and `bswap` on x86_64 with those extensions, `cnt`, `clz`, `rbit` and `rev` on aarch64 and `cpop`, `clz`, `ctz` and `rev8` on riscv64 with `zbb`, and mirl's expansion where it has none. `clz(0)` and `ctz(0)` still answer 64 (#1170).
+- `std.crypto.ct.copy_bytes` and `move_bytes` move 16-byte chunks on x86_64 and aarch64 under `#[constant_time("soft")]`, so `memory.copy` and `move` on `^` data run at the speed of the public kernel, about 15 times faster than the byte loop at 4 KiB. Every load and store stays at a public offset from a public base and every branch decides on the length or the two addresses, which the build proves. riscv64 and wasm32 keep the byte loop, and `std.memory.secret`'s own `copy_secret` folds into `ct.copy_bytes` (#1180).
+- `std.format` and `std.print` refuse a `^` argument saying it has no rendering, since output is a public place, and to write `x:>T` at the argument to declassify it (#1182).
+
+### Fixed
+
+- `std.memory.secret`'s `borrow_copy` gives the right bytes when its two spans overlap, where its forward byte loop smeared an overlapping copy upward. It now moves through the overlap-safe `ct.move_bytes` (#1180).
+
+## [10.2.0] - 2026-11-27
+
+### Added
+
+- `std.filesystem.open_append` and `open_append_native` open a file for appending, creating it where it does not exist, as `create` opens one for writing, and `append_bytes` and `append_bytes_native` write a buffer to its end, as `write_bytes` writes a whole file. Every target honours the append (#1166).
+- `std.system.capability.HAS_TERMINAL` says whether the target has terminal control, false on wasi. `std.terminal` gates on it and names it in its refusal, so a consumer that gates its use of the module has a flag to gate on (#1175).
+- `std.system.os.windows.handle_identity` takes the identity of a raw handle the caller opened itself, and `std.system.file_identity.lasting` and `std.filesystem.identity_lasting` tell whether an identity names its file for as long as the file exists (#1169).
+
+### Changed
+
+- `std.format` erases each argument where the pack unrolls, instanced once per argument type in place of once per pack shape, and `printf`, `eprintf`, `printlnf` and `eprintlnf` in `std.print` each make one pack instance in place of a chain of three. The public surface and the output of `std.format` and `std.print` are unchanged byte for byte, and a pack instance compiles to a fraction of its former code: a 12-argument `printlnf` goes from 3086 lines of optimized IR to 249, plus one eraser of under 20 lines for each distinct argument type, shared by every pack shape (#1171).
+
+### Fixed
+
+- On windows, a file on a volume with no stable file id, such as FAT or exFAT, has an identity, where taking it failed with an invalid argument. Its identity is the volume serial and 64-bit file index, of the new kind `WINDOWS_ENTRY`, which names a directory entry and is the one kind `lasting` answers false for. NTFS and ReFS keep the 128-bit `WINDOWS_LOCAL` form (#1169).
+- On wasi, `std.system.os.wasi` reads the arguments and the environment on their first use, each once under a gate on `std.sync.atomic`'s word operations, where only `std.runtime`'s `_start` read them. A module its host calls through its exports has no `_start`, so its `getenv` answered `ENOENT` for every name and its argument count was 0. `_start` still reads both before `main` (#1167).
+
+## [10.1.1] - 2026-11-24
+
+### Fixed
+
+- `std.memory.buffers` ensures slot table capacity for `slots_committed` on fresh acquires inside an account reservation (evicting a retained chunk if metadata allocation fails), preventing slot exhaustion and allocate/free spin loops when retained chunks fill the initial table (#1163).
+
+## [10.1.0] - 2026-11-24
+
+### Added
+
+- `std.process.limits.MemoryLimit` and `std.process.limits.locked_memory()` backed by `std.system.os.locked_memory_limit` to read the process locked-memory limit (`RLIMIT_MEMLOCK` on Linux and Darwin, `ENOTSUP` on Windows and WASI) (#1160).
+
+### Changed
+
+- `std.memory.buffers` packs small secret buffer classes (`stride <= 2048`) into shared 4 KiB locked slabs instead of locking one page per chunk (#1159).
+
+## [10.0.1] - 2026-11-23
+
+### Fixed
+
+- Windows `std.system.os.windows.shared.lock` and `map_secret` grow the process working set via `SetProcessWorkingSetSize` under synchronization when `VirtualLock` hits `ERROR_WORKING_SET_QUOTA`, allowing secret allocations past Windows' 200 KiB default minimum working set without falling back to unlocked memory, and `win32_error` maps `ERROR_WORKING_SET_QUOTA` and `ERROR_NO_SYSTEM_RESOURCES` to `ENOMEM` (#1157).
+
+## [10.0.0] - 2026-11-23
+
+### Added
+
+- WASI Preview 1 (`wasi-wasm32`) runtime, entrypoint, `memory.grow` page allocation, plain single-threaded atomics, and capability-gated standard library surface (#1111).
+- Windows ARM64 (`windows-aarch64`) runtime and main-thread TLS teardown (#1107).
+- Linux RISC-V 32 (`linux-riscv32`) runtime and thread-local storage (#1105).
+- Freestanding runtime startup taking stack bounds from `mink`, FP/SIMD/SSE initialization across `x86_64`, `aarch64`, and `riscv64`, and timing availability publication (#1100, #1126, #1137).
+- Time of day, local date-time, and RFC 3339 reader support in `std.chrono`.
+- Per-thread TLS allocation wiped on exit and lifetime allocation counters on `std.allocator.heap` (#1109, #1133).
+- `std.terminal.is_terminal` (#899) and wide integer parsing/formatting for `u256`, `i256`, `u512`, and `i512` (#1110).
+
+### Changed
+
+- **Breaking:** Migrated the library manifest, target qualifiers, and source tree to Mach 7 (`#1005`). See `MIGRATION.md` for the full rename guide.
+- **Breaking:** Moved cryptographic hashing, DEFLATE/zlib/gzip compression, TOML, and JSON out of `std` into standalone packages.
+- **Breaking:** Unified lifecycle and cleanup names across modules and standardized callback fields with the `fn_` prefix.
+- **Breaking:** Rewrote `std.args` as a plain argument parser with help, version, reserved short options, and structured exit codes (#1150).
+- **Breaking:** Moved child process lifecycles to wait queues (requiring Linux 5.10 as the minimum kernel floor) and updated name resolution to take a cancellation scope.
+- **Breaking:** Split secret memory management across focused modules backed by locked mappings, `$zeroize` wiping, and structured allocation errors (#1019, #1115).
+- Span sources grant sizes within a requested range and heap pools track retained spans under a byte budget.
+- Faster whole-file buffered reads (#988) and constant-time borrow entry allocation (#926).
+
+### Fixed
+
+- Windows `os.sleep` uses high-resolution waitable timers to avoid 15.6 ms system clock quantization.
+- Fixed loader-hosted startup and page-size discovery (#916, #1145), naked entry/thread trampolines (#1104), Darwin Mach-O asm symbols (#1109), aarch64 SHA-256 byte-swap asm (#1141), and macOS/Windows hardware test compatibility.
+
 ## [9.5.0] - 2026-10-03
 
 ### Added

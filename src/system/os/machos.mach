@@ -12,7 +12,8 @@
 # (FDPATH) first. thread, socket and readiness operations use the native
 # kernel interfaces below.
 
-use io_error:      std.io.error;
+use io_error: std.io.error;
+use std.sync.atomic;
 use cpu_features_: std.system.cpu.features;
 use identities:    std.system.file_identity;
 use os_shared:     std.system.os.shared;
@@ -24,69 +25,69 @@ use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_len;
 use std.types.string.str_starts_with;
-use std.sync.atomic;
 
-$if (!($mach.build.os == $mach.os.freestanding && $mach.build.platform == "machos")) {
+$if (!($mach.build.sys == $mach.sys.freestanding && $mach.build.platform == "machos")) {
     $error("std.system.os.machos: requires a freestanding target with platform \"machos\"");
 }
+
 $if ($mach.build.arch != $mach.arch.x86_64) {
     $error("std.system.os.machos: MachOS runs on x86_64 only");
 }
 
 # system calls
-val SYS_EXIT:      usize = 0;
-val SYS_READ:      usize = 1;
-val SYS_WRITE:     usize = 2;
-val SYS_OPEN:      usize = 3;
-val SYS_CLOSE:     usize = 4;
-val SYS_SPAWN:     usize = 5;
-val SYS_WAIT:      usize = 6;
-val SYS_READDIR:   usize = 7;
-val SYS_STAT:      usize = 8;
-val SYS_MKDIR:     usize = 9;
-val SYS_REMOVE:    usize = 10;
-val SYS_CHDIR:     usize = 11;
-val SYS_GETCWD:    usize = 12;
-val SYS_PIPE:      usize = 13;
-val SYS_SLEEP:     usize = 14;
-val SYS_INFO:      usize = 15;
-val SYS_GETPID:    usize = 16;
-val SYS_KILL:      usize = 18;
-val SYS_SBRK:      usize = 19;
-val SYS_RENAME:    usize = 21;
-val SYS_SEEK:      usize = 22;
-val SYS_SYNC:      usize = 23;
-val SYS_FSTAT:     usize = 35;
-val SYS_SIGACTION: usize = 39;
-val SYS_CHMOD:     usize = 49;
-val SYS_ACCESS:    usize = 58;
-val SYS_MMAP:      usize = 59;
-val SYS_MUNMAP:    usize = 60;
-val SYS_MPROTECT:  usize = 61;
-val SYS_CLOCK:     usize = 63;
-val SYS_GETRANDOM: usize = 64;
-val SYS_PREAD:     usize = 65;
-val SYS_PWRITE:    usize = 66;
-val SYS_FDPATH:    usize = 67;
-val SYS_SOCKET:    usize = 68;
-val SYS_BIND:      usize = 69;
-val SYS_CONNECT:   usize = 70;
-val SYS_SENDTO:    usize = 71;
-val SYS_RECVFROM:  usize = 72;
-val SYS_SETSOCKOPT: usize = 73;
-val SYS_GETSOCKNAME: usize = 74;
-val SYS_LISTEN:    usize = 75;
-val SYS_ACCEPT:    usize = 76;
-val SYS_ACCEPT4:   usize = 91;
-val SYS_SHUTDOWN:  usize = 77;
-val SYS_GETPEERNAME: usize = 78;
-val SYS_SYMLINK: usize = 93;
+val SYS_EXIT:                     usize = 0;
+val SYS_READ:                     usize = 1;
+val SYS_WRITE:                    usize = 2;
+val SYS_OPEN:                     usize = 3;
+val SYS_CLOSE:                    usize = 4;
+val SYS_SPAWN:                    usize = 5;
+val SYS_WAIT:                     usize = 6;
+val SYS_READDIR:                  usize = 7;
+val SYS_STAT:                     usize = 8;
+val SYS_MKDIR:                    usize = 9;
+val SYS_REMOVE:                   usize = 10;
+val SYS_CHDIR:                    usize = 11;
+val SYS_GETCWD:                   usize = 12;
+val SYS_PIPE:                     usize = 13;
+val SYS_SLEEP:                    usize = 14;
+val SYS_INFO:                     usize = 15;
+val SYS_GETPID:                   usize = 16;
+val SYS_KILL:                     usize = 18;
+val SYS_SBRK:                     usize = 19;
+val SYS_RENAME:                   usize = 21;
+val SYS_SEEK:                     usize = 22;
+val SYS_SYNC:                     usize = 23;
+val SYS_FSTAT:                    usize = 35;
+val SYS_SIGACTION:                usize = 39;
+val SYS_CHMOD:                    usize = 49;
+val SYS_ACCESS:                   usize = 58;
+val SYS_MMAP:                     usize = 59;
+val SYS_MUNMAP:                   usize = 60;
+val SYS_MPROTECT:                 usize = 61;
+val SYS_CLOCK:                    usize = 63;
+val SYS_GETRANDOM:                usize = 64;
+val SYS_PREAD:                    usize = 65;
+val SYS_PWRITE:                   usize = 66;
+val SYS_FDPATH:                   usize = 67;
+val SYS_SOCKET:                   usize = 68;
+val SYS_BIND:                     usize = 69;
+val SYS_CONNECT:                  usize = 70;
+val SYS_SENDTO:                   usize = 71;
+val SYS_RECVFROM:                 usize = 72;
+val SYS_SETSOCKOPT:               usize = 73;
+val SYS_GETSOCKNAME:              usize = 74;
+val SYS_LISTEN:                   usize = 75;
+val SYS_ACCEPT:                   usize = 76;
+val SYS_ACCEPT4:                  usize = 91;
+val SYS_SHUTDOWN:                 usize = 77;
+val SYS_GETPEERNAME:              usize = 78;
+val SYS_SYMLINK:                  usize = 93;
 val SYS_PUBLICATION_CAPABILITIES: usize = 94;
-val SYS_FCHMOD: usize = 95;
-val SYS_THREAD_NAME: usize = 97;
-val SYS_AFFINITY: usize = 98;
-val SYS_STACK_BOUNDS: usize = 99;
-val SYS_READDIR_LONG: usize = 100;
+val SYS_FCHMOD:                   usize = 95;
+val SYS_THREAD_NAME:              usize = 97;
+val SYS_AFFINITY:                 usize = 98;
+val SYS_STACK_BOUNDS:             usize = 99;
+val SYS_READDIR_LONG:             usize = 100;
 
 # MachOS's own socket options (SETSOCKOPT takes the value itself)
 val MACHOS_SO_RCVTIMEO:  usize = 1;
@@ -282,14 +283,19 @@ pub val EINPROGRESS:  i64 = -45;
 pub val EINTR_MAX_RETRIES: usize = 8;
 
 # feature detection
-pub fun has_numa() bool { ret false; }
-pub fun has_huge_pages() bool { ret false; }
+pub fun has_numa() bool {
+    ret false;
+}
+
+pub fun has_huge_pages() bool {
+    ret false;
+}
 
 # syscall wrappers
 
 pub fun syscall0(n: usize) i64 {
     var out: i64;
-    asm x86_64 {
+    asm x86-64 {
         mov rax, {n}
         syscall
         mov {out}, rax
@@ -299,7 +305,7 @@ pub fun syscall0(n: usize) i64 {
 
 pub fun syscall1(n: usize, a0: usize) i64 {
     var out: i64;
-    asm x86_64 {
+    asm x86-64 {
         mov rax, {n}
         mov rdi, {a0}
         syscall
@@ -310,7 +316,7 @@ pub fun syscall1(n: usize, a0: usize) i64 {
 
 pub fun syscall2(n: usize, a0: usize, a1: usize) i64 {
     var out: i64;
-    asm x86_64 {
+    asm x86-64 {
         mov rax, {n}
         mov rdi, {a0}
         mov rsi, {a1}
@@ -322,7 +328,7 @@ pub fun syscall2(n: usize, a0: usize, a1: usize) i64 {
 
 pub fun syscall3(n: usize, a0: usize, a1: usize, a2: usize) i64 {
     var out: i64;
-    asm x86_64 {
+    asm x86-64 {
         mov rax, {n}
         mov rdi, {a0}
         mov rsi, {a1}
@@ -335,7 +341,7 @@ pub fun syscall3(n: usize, a0: usize, a1: usize, a2: usize) i64 {
 
 pub fun syscall4(n: usize, a0: usize, a1: usize, a2: usize, a3: usize) i64 {
     var out: i64;
-    asm x86_64 {
+    asm x86-64 {
         mov rax, {n}
         mov rdi, {a0}
         mov rsi, {a1}
@@ -349,7 +355,7 @@ pub fun syscall4(n: usize, a0: usize, a1: usize, a2: usize, a3: usize) i64 {
 
 pub fun syscall5(n: usize, a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) i64 {
     var out: i64;
-    asm x86_64 {
+    asm x86-64 {
         mov rax, {n}
         mov rdi, {a0}
         mov rsi, {a1}
@@ -429,8 +435,8 @@ pub fun reallocate(p: ptr, old_size: usize, new_size: usize) ptr {
     if (fresh == nil) { ret nil; }
     var n: usize = old_size;
     if (new_size < n) { n = new_size; }
-    val src: *u8 = p::*u8;
-    val dst: *u8 = fresh::*u8;
+    val src: *u8   = p::*u8;
+    val dst: *u8   = fresh::*u8;
     var i:   usize = 0;
     for (i < n) {
         dst[i] = src[i];
@@ -458,15 +464,37 @@ pub fun protect(p: ptr, size: usize, prot: u32) i64 {
     ret syscall3(SYS_MPROTECT, p::usize, size, prot::usize);
 }
 
-pub fun lock(p: ptr, size: usize) i64 { ret ENOTSUP; }
-pub fun unlock(p: ptr, size: usize) i64 { ret ENOTSUP; }
-pub fun advise(p: ptr, size: usize, advice: u32) i64 { ret ENOTSUP; }
+pub fun lock(p: ptr, size: usize) i64 {
+    ret ENOTSUP;
+}
 
-pub fun allocate_huge(size: usize, page_size: usize) ptr { ret nil; }
-pub fun numa_node_count() usize { ret 1; }
-pub fun numa_current_node() usize { ret 0; }
-pub fun numa_allocate(size: usize, node: usize) ptr { ret allocate(size); }
-pub fun numa_move(p: ptr, size: usize, node: usize) i64 { ret ENOTSUP; }
+pub fun unlock(p: ptr, size: usize) i64 {
+    ret ENOTSUP;
+}
+
+pub fun advise(p: ptr, size: usize, advice: u32) i64 {
+    ret ENOTSUP;
+}
+
+pub fun allocate_huge(size: usize, page_size: usize) ptr {
+    ret nil;
+}
+
+pub fun numa_node_count() usize {
+    ret 1;
+}
+
+pub fun numa_current_node() usize {
+    ret 0;
+}
+
+pub fun numa_allocate(size: usize, node: usize) ptr {
+    ret allocate(size);
+}
+
+pub fun numa_move(p: ptr, size: usize, node: usize) i64 {
+    ret ENOTSUP;
+}
 
 # a private copy of a file's pages
 pub fun map_file(fd: i32, offset: usize, size: usize, prot: u32) ptr {
@@ -477,7 +505,7 @@ pub fun map_file(fd: i32, offset: usize, size: usize, prot: u32) ptr {
 
 # file mappings are private copies: there is nothing to write back
 pub fun sync_file(p: ptr, size: usize) i64 {
-    ret 0;
+    ret ENOTSUP;
 }
 
 # files
@@ -505,8 +533,8 @@ pub fun write_at(fd: i32, buf: *u8, count: usize, offset: u64) i64 {
 }
 
 pub fun open(dirfd: i32, path: *u8, flags: i32, mode: i32) i64 {
-    var full:   [512]u8;
-    val n:      i64 = resolve(dirfd, path, ?full[0]);
+    var full: [512]u8;
+    val n:    i64 = resolve(dirfd, path, ?full[0]);
     if (n < 0) { ret n; }
     var native: i32 = flags;
     if ((native & O_RDWR) == 0) { native = native | O_RDONLY; }
@@ -524,8 +552,8 @@ pub fun sync_fd(fd: i32) i64 {
 
 fun fill_stat(native: *NativeStat, st: *stat_t) {
     var kind: u32 = S_IFREG;
-    if (native.kind == KIND_DIR) { kind = S_IFDIR; }
-    or (native.kind == KIND_DEV) { kind = S_IFCHR; }
+    if (native.kind == KIND_DIR)  { kind = S_IFDIR; }
+    or (native.kind == KIND_DEV)  { kind = S_IFCHR; }
     or (native.kind == KIND_PIPE) { kind = S_IFIFO; }
     or (native.kind == KIND_LINK) { kind = S_IFLNK; }
     st.st_dev        = native.dev;
@@ -557,8 +585,8 @@ pub fun stat(fd: i32, st: *stat_t) i64 {
 
 # the final entry follows links unless AT_SYMLINK_NOFOLLOW is requested
 pub fun stat_path(dirfd: i32, path: *u8, st: *stat_t, flags: i32) i64 {
-    var full:   [512]u8;
-    val n:      i64 = resolve(dirfd, path, ?full[0]);
+    var full: [512]u8;
+    val n:    i64 = resolve(dirfd, path, ?full[0]);
     if (n < 0) { ret n; }
     var native: NativeStat;
     val r:      i64 = syscall4(SYS_STAT, (?full[0])::usize, n::usize, (?native)::usize, flags::u32::usize);
@@ -602,7 +630,10 @@ pub fun retain_identity_at(dirfd: i32, path: *u8, access: identities.Access, out
     val fd: i64 = open(dirfd, path, 1024 | (access::i32 << 11) | O_NOFOLLOW, 0);
     if (fd < 0) { ret fd; }
     val result: i64 = file_identity(fd::i32, out);
-    if (result < 0) { close(fd::i32); ret result; }
+    if (result < 0) {
+        close(fd::i32);
+        ret result;
+    }
     ret fd;
 }
 
@@ -622,7 +653,7 @@ pub fun unlink(dirfd: i32, path: *u8, flags: i32) i64 {
     if (n < 0) { ret n; }
     var native: NativeStat;
     val r:      i64 = syscall4(SYS_STAT, (?full[0])::usize, n::usize, (?native)::usize, 256);
-    if (r < 0) { ret r; }
+    if (r < 0)                                                  { ret r; }
     if ((flags & AT_REMOVEDIR) != 0 && native.kind != KIND_DIR) { ret ENOTDIR; }
     if ((flags & AT_REMOVEDIR) == 0 && native.kind == KIND_DIR) { ret EISDIR; }
     ret syscall2(SYS_REMOVE, (?full[0])::usize, n::usize);
@@ -638,10 +669,12 @@ pub fun rename(olddir: i32, oldpath: *u8, newdir: i32, newpath: *u8) i64 {
     ret syscall4(SYS_RENAME, (?from[0])::usize, fl::usize, (?to[0])::usize, tl::usize);
 }
 
-# one process at a time writes a file on MachOS for now: locks always succeed
+# MachOS has no advisory file-lock syscall. Do not promise exclusion.
 pub fun lock_fd(fd: i32, op: i32) i64 {
-    var st: stat_t;
-    ret stat(fd, ?st);
+    var st:     stat_t;
+    val status: i64 = stat(fd, ?st);
+    if (status < 0) { ret status; }
+    ret ENOTSUP;
 }
 
 pub fun symlink(target: *u8, linkpath: *u8) i64 {
@@ -696,14 +729,14 @@ pub fun directory_next(cursor: *DirectoryCursor, out: *DirectoryEntry) i64 {
     }
     cursor.name[n] = 0;
     var hint: u8 = 8; # DT_REG
-    if (cursor.entry.kind == KIND_DIR) { hint = 4; }
-    or (cursor.entry.kind == KIND_DEV) { hint = 2; }
+    if (cursor.entry.kind == KIND_DIR)  { hint = 4; }
+    or (cursor.entry.kind == KIND_DEV)  { hint = 2; }
     or (cursor.entry.kind == KIND_PIPE) { hint = 1; }
     @out = DirectoryEntry{name: (?cursor.name[0])::str, length: n, type_hint: hint};
     ret 1;
 }
 
-pub fun directory_close(cursor: *DirectoryCursor) i64 {
+pub fun directory_dnit(cursor: *DirectoryCursor) i64 {
     if (cursor == nil || cursor.address != cursor::usize) { ret EINVAL; }
     cursor.active = false;
     ret 0;
@@ -760,7 +793,7 @@ pub fun getenv(name: *u8, buf: *u8, cap: usize) i64 {
 pub fun getcwd(buf: *u8, size: usize) i64 {
     var here: [512]u8;
     val n:    i64 = syscall2(SYS_GETCWD, (?here[0])::usize, PATH_MAX);
-    if (n < 0) { ret n; }
+    if (n < 0)               { ret n; }
     if (n::usize + 1 > size) { ret ERANGE; }
     var i: usize = 0;
     for (i < n::usize) {
@@ -773,30 +806,45 @@ pub fun getcwd(buf: *u8, size: usize) i64 {
 
 # the runtime knows MachOS's page size and stack without asking
 pub fun capture_pagesz() {}
+
 pub fun capture_main_stack() {}
-pub fun loader_present() bool { ret false; }
+
+pub fun loader_present() bool {
+    ret false;
+}
 
 # process
 
+#[noreturn]
 pub fun terminate(code: i64) {
     syscall1(SYS_EXIT, code::usize);
-    asm x86_64 { hlt }
+    #[noreturn]
+    asm x86-64 { ud2 }
 }
 
+#[noreturn]
 pub fun abort() {
     terminate(255);
 }
 
-pub fun fork() i64 { ret syscall0(36); }
-pub fun vfork() i64 { ret syscall0(36); }
+pub fun fork() i64 {
+    ret syscall0(36);
+}
 
-pub fun exec(pathname: *u8, argv: **u8, envp: **u8) i64 {
+pub fun vfork() i64 {
+    ret syscall0(36);
+}
+
+pub fun exec(pathname: *u8, argv: **u8, envp: os_shared.Environment) i64 {
+    if (sel envp.given) {
+        if (envp.given == nil) { ret EINVAL; }
+    }
     var args: [8192]u8;
     var env:  [16384]u8;
     val al:   i64 = pack(argv, ?args[0], 8192);
     if (al < 0) { ret al; }
     # the environment ends with an empty string
-    val el: i64 = pack(envp, ?env[0], 16383);
+    val el: i64 = pack(environment(envp), ?env[0], 16383);
     if (el < 0) { ret el; }
     env[el::usize] = 0;
     ret syscall5(37, pathname::usize, str_len(pathname), (?args[0])::usize, al::usize, (?env[0])::usize);
@@ -893,12 +941,15 @@ fun pack(list: **u8, out: *u8, cap: usize) i64 {
 # redirect: whether stdin, stdout and stderr replace the inherited handles
 # grouped:  whether it leads a new process group
 # ret:      the child's pid, or a negative native code
-fun spawn_with(pathname: *u8, argv: **u8, envp: **u8, cwd: *u8, redirect: bool, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, grouped: bool) i64 {
+fun spawn_with(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8, redirect: bool, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, grouped: bool) i64 {
     if (pathname == nil) { ret EFAULT; }
+    if (sel envp.given) {
+        if (envp.given == nil) { ret EINVAL; }
+    }
     var args: [8192]u8;
     var env:  [16384]u8;
     var al:   i64 = pack(argv, ?args[0], 8192);
-    if (al < 0) { ret al; }
+    if (al < 0)  { ret al; }
     if (al == 0) { al = pack(?pathname, ?args[0], 8192); }
     var how: NativeSpawn;
     var i:   usize = 0;
@@ -906,7 +957,7 @@ fun spawn_with(pathname: *u8, argv: **u8, envp: **u8, cwd: *u8, redirect: bool, 
         how.handles[i] = FD_NONE;
         i              = i + 1;
     }
-    how.group   = 0;
+    how.group = 0;
     if (grouped) { how.group = 0xFFFFFFFFFFFFFFFF; }
     how.map_fds = 0;
     if (redirect) {
@@ -915,9 +966,8 @@ fun spawn_with(pathname: *u8, argv: **u8, envp: **u8, cwd: *u8, redirect: bool, 
         how.handles[1] = stdout_fd::isize::u64;
         how.handles[2] = stderr_fd::isize::u64;
     }
-    var source: **u8 = envp;
-    if (source == nil) { source = environ(); }
-    val el: i64 = pack(source, ?env[0], 16384);
+    val source: **u8 = environment(envp);
+    val el:     i64  = pack(source, ?env[0], 16384);
     if (el < 0) { ret el; }
     how.env     = ?env[0];
     how.env_len = el::u64;
@@ -935,35 +985,37 @@ fun spawn_with(pathname: *u8, argv: **u8, envp: **u8, cwd: *u8, redirect: bool, 
     ret pid;
 }
 
-pub fun spawn(pathname: *u8, argv: **u8, envp: **u8) i64 {
+pub fun spawn(pathname: *u8, argv: **u8, envp: os_shared.Environment) i64 {
     ret spawn_with(pathname, argv, envp, nil, false, 0, 1, 2, false);
 }
 
-pub fun spawn_grouped(pathname: *u8, argv: **u8, envp: **u8) i64 {
+pub fun spawn_grouped(pathname: *u8, argv: **u8, envp: os_shared.Environment) i64 {
     ret spawn_with(pathname, argv, envp, nil, false, 0, 1, 2, true);
 }
 
-pub fun spawn_in(pathname: *u8, argv: **u8, envp: **u8, cwd: *u8) i64 {
+pub fun spawn_in(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8) i64 {
     ret spawn_with(pathname, argv, envp, cwd, false, 0, 1, 2, false);
 }
 
-pub fun spawn_redirected(pathname: *u8, argv: **u8, envp: **u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
+pub fun spawn_redirected(pathname: *u8, argv: **u8, envp: os_shared.Environment, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
     ret spawn_with(pathname, argv, envp, nil, true, stdin_fd, stdout_fd, stderr_fd, false);
 }
 
-pub fun spawn_redirected_grouped(pathname: *u8, argv: **u8, envp: **u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
+pub fun spawn_redirected_grouped(pathname: *u8, argv: **u8, envp: os_shared.Environment, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
     ret spawn_with(pathname, argv, envp, nil, true, stdin_fd, stdout_fd, stderr_fd, true);
 }
 
-pub fun spawn_redirected_in(pathname: *u8, argv: **u8, envp: **u8, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
+pub fun spawn_redirected_in(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
     ret spawn_with(pathname, argv, envp, cwd, true, stdin_fd, stdout_fd, stderr_fd, false);
 }
 
-pub fun spawn_redirected_in_grouped(pathname: *u8, argv: **u8, envp: **u8, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
+pub fun spawn_redirected_in_grouped(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
     ret spawn_with(pathname, argv, envp, cwd, true, stdin_fd, stdout_fd, stderr_fd, true);
 }
 
-pub fun running_under_user_emulation() bool { ret false; }
+pub fun running_under_user_emulation() bool {
+    ret false;
+}
 
 pub fun getpid() i64 {
     ret syscall0(SYS_GETPID);
@@ -990,7 +1042,8 @@ pub fun open_file_limit(out: *os_shared.FileLimit) i64 {
 }
 
 pub fun set_open_file_limit(limit: os_shared.FileLimit) i64 {
-    if (limit.soft > HANDLES || limit.hard > HANDLES) { ret EPERM; }
+    if (limit.soft > HANDLES || limit.hard > HANDLES)   { ret EPERM; }
+    if (limit.soft != HANDLES || limit.hard != HANDLES) { ret ENOTSUP; }
     ret 0;
 }
 
@@ -1032,8 +1085,13 @@ pub fun cpu_count() i64 {
     ret info[5]::i64;
 }
 
-pub fun thread_affinity(words: *u64, capacity: usize, out_count: *usize) i64 { ret syscall4(SYS_AFFINITY, 0, words::usize, capacity, out_count::usize); }
-pub fun set_thread_affinity(words: *u64, count: usize) i64 { ret syscall4(SYS_AFFINITY, 1, words::usize, count, 0); }
+pub fun thread_affinity(words: *u64, capacity: usize, out_count: *usize) i64 {
+    ret syscall4(SYS_AFFINITY, 0, words::usize, capacity, out_count::usize);
+}
+
+pub fun set_thread_affinity(words: *u64, count: usize) i64 {
+    ret syscall4(SYS_AFFINITY, 1, words::usize, count, 0);
+}
 
 # entropy
 
@@ -1072,10 +1130,13 @@ val SYS_GETTID:       usize = 84;
 
 pub val THREAD_STACK_GUARD: usize = 65536;
 
-fun thread_stack_size(reserve: usize) usize { ret reserve + THREAD_STACK_GUARD; }
+fun thread_stack_size(reserve: usize) usize {
+    # Keep the requested usable stack below TLS, the block and the start context.
+    ret (reserve + THREAD_STACK_GUARD + tls_span() + 4096 + 112 + 4095) & ~(4095::usize);
+}
 
 fun thread_block_reserve() usize {
-    ret ($size_of(os_shared.ThreadBlock)::usize + 15) & ~(15::usize);
+    ret 4096;
 }
 
 fun thread_block_prepare(block: *os_shared.ThreadBlock) {
@@ -1086,10 +1147,10 @@ fun thread_block_prepare(block: *os_shared.ThreadBlock) {
 
 # a stack of `reserve` usable bytes above a guard that faults
 fun thread_stack_allocate(reserve: usize, commit: usize, base: *usize) i64 {
-    if (commit != 0)                                { ret ENOTSUP; }
-    if (reserve > ~(0::usize) - THREAD_STACK_GUARD) { ret ENOMEM; }
-    val size: usize = thread_stack_size(reserve);
-    val mapped: ptr = allocate(size);
+    if (commit != 0)                                                                 { ret ENOTSUP; }
+    if (reserve > ~(0::usize) - THREAD_STACK_GUARD - tls_span() - 4096 - 112 - 4095) { ret ENOMEM; }
+    val size:   usize = thread_stack_size(reserve);
+    val mapped: ptr   = allocate(size);
     if (mapped == nil) { ret ENOMEM; }
     val guarded: i64 = protect(mapped, THREAD_STACK_GUARD, 0);
     if (guarded < 0) {
@@ -1100,45 +1161,23 @@ fun thread_stack_allocate(reserve: usize, commit: usize, base: *usize) i64 {
     ret 0;
 }
 
-# where a new thread begins: the values thread_spawn left at its stack
-# pointer (rbp + 8 on, once the prologue ran)
+# where a new thread begins: the kernel passes thread_spawn's context in rdi.
+# No compiler-generated frame layout is part of this ABI.
 #[symbol("_std_machos_thread_trampoline")]
-fun thread_trampoline() {
-    var fn_addr:          usize = 0;
-    var arg_addr:         usize = 0;
-    var state_addr:       usize = 0;
-    var reclaimable_addr: usize = 0;
-    var owner_base:       usize = 0;
-    var owner_size:       usize = 0;
-    var stack_base:       usize = 0;
-    var stack_size:       usize = 0;
-    var setup_addr:       usize = 0;
-    var run_addr:         usize = 0;
-    asm x86_64 {
-        mov rax, [rbp+8]
-        mov {fn_addr}, rax
-        mov rax, [rbp+16]
-        mov {arg_addr}, rax
-        mov rax, [rbp+24]
-        mov {state_addr}, rax
-        mov rax, [rbp+32]
-        mov {reclaimable_addr}, rax
-        mov rax, [rbp+40]
-        mov {owner_base}, rax
-        mov rax, [rbp+48]
-        mov {owner_size}, rax
-        mov rax, [rbp+56]
-        mov {stack_base}, rax
-        mov rax, [rbp+64]
-        mov {stack_size}, rax
-        lea rax, [rbp+80]
-        mov {setup_addr}, rax
-        lea rax, [rbp+88]
-        mov {run_addr}, rax
-    }
-
-    val setup: *i64 = setup_addr::*i64;
-    val run:   *i64 = run_addr::*i64;
+#[noreturn]
+fun thread_trampoline(context: *usize) {
+    val fn_addr:          usize = context[0];
+    val arg_addr:         usize = context[1];
+    val state_addr:       usize = context[2];
+    val reclaimable_addr: usize = context[3];
+    val owner_base:       usize = context[4];
+    val owner_size:       usize = context[5];
+    val stack_base:       usize = context[6];
+    val stack_size:       usize = context[7];
+    val setup_addr:       usize = (?context[9])::usize;
+    val run_addr:         usize = (?context[10])::usize;
+    val setup:            *i64  = setup_addr::*i64;
+    val run:              *i64  = run_addr::*i64;
     atomic.store(setup, 1);
     thread_wake(setup);
     for (atomic.load(run) == 0) { thread_wait(run, 0); }
@@ -1147,13 +1186,15 @@ fun thread_trampoline() {
     if (atomic.load(run) > 0) {
         val fn_ptr: fun(*u8) = fn_addr::fun(*u8);
         fn_ptr(arg_addr::*u8);
+        thread_exit_wipe();
         val state:    *i64 = state_addr::*i64;
         var expected: i64  = 0;
         if (!atomic.cas(state, ?expected, 1)) { detached = 1; }
     }
 
     # off its own stack from here: registers and system calls only
-    asm x86_64 {
+    #[noreturn]
+    asm x86-64 {
         mov r12, {stack_base}
         mov r13, {stack_size}
         mov r14, {reclaimable_addr}
@@ -1182,8 +1223,8 @@ fun thread_trampoline() {
     2:
         mov rax, 80           # THREAD_EXIT
         syscall
+        ud2
     }
-    asm x86_64 { hlt }
 }
 
 pub fun thread_spawn(
@@ -1191,18 +1232,19 @@ pub fun thread_spawn(
     owner: ptr, owner_size: usize, name: *u8,
     stack_reserve: usize, stack_commit: usize, native: *usize,
 ) i64 {
-    var stack_base: usize = 0;
-    val allocation_error: i64 = thread_stack_allocate(stack_reserve, stack_commit, ?stack_base);
+    var stack_base:       usize = 0;
+    val allocation_error: i64   = thread_stack_allocate(stack_reserve, stack_commit, ?stack_base);
     if (allocation_error < 0) { ret allocation_error; }
 
-    val stack_size: usize = thread_stack_size(stack_reserve);
-    val stack_top:  usize = stack_base + stack_size;
-    val block_addr: usize = stack_top - thread_block_reserve();
-    val child_sp:   usize = block_addr - 104;
-    val block: *os_shared.ThreadBlock = block_addr::*os_shared.ThreadBlock;
+    val stack_size: usize                  = thread_stack_size(stack_reserve);
+    val stack_top:  usize                  = stack_base + stack_size;
+    val block_addr: usize                  = stack_top - thread_block_reserve();
+    val child_sp:   usize                  = block_addr - tls_span() - 104;
+    val block:      *os_shared.ThreadBlock = block_addr::*os_shared.ThreadBlock;
     thread_block_prepare(block);
     block.stack_low  = stack_base + THREAD_STACK_GUARD;
-    block.stack_high = block_addr;
+    block.stack_high = child_sp;
+    tls_prepare(block);
     @(child_sp::*usize)        = f::usize;
     @((child_sp + 8)::*usize)  = arg::usize;
     @((child_sp + 16)::*usize) = state::usize;
@@ -1217,14 +1259,14 @@ pub fun thread_spawn(
     @((child_sp + 88)::*i64)   = 0;
 
     val entry: usize = thread_trampoline::usize;
-    asm x86_64 { mfence }
+    asm x86-64 { mfence }
     val tid: i64 = syscall5(SYS_THREAD_SPAWN, entry, child_sp, child_sp, block_addr, 0);
     if (tid < 0) {
         deallocate(stack_base::ptr, stack_size);
         ret tid;
     }
 
-    # the trampoline's rbp is child_sp - 8: its rbp+80 and rbp+88 are these
+    # these handshake words are context slots 9 and 10
     val setup: *i64 = (child_sp + 72)::*i64;
     val run:   *i64 = (child_sp + 80)::*i64;
     for (atomic.load(setup) == 0) { thread_wait(setup, 0); }
@@ -1240,9 +1282,13 @@ pub fun thread_join(native: usize, reclaimable: *i64) i64 {
     ret 0;
 }
 
-pub fun thread_detach(native: usize) i64 { ret 0; }
+pub fun thread_detach(native: usize) i64 {
+    ret 0;
+}
 
-pub fun thread_current_id() i64 { ret syscall0(SYS_GETTID); }
+pub fun thread_current_id() i64 {
+    ret syscall0(SYS_GETTID);
+}
 
 pub fun thread_current_name(name: *u8, cap: usize) i64 {
     ret syscall4(SYS_THREAD_NAME, 0, name::usize, cap, 0);
@@ -1258,12 +1304,12 @@ pub fun thread_wait(addr: *i64, expected: i64) i64 {
 pub fun thread_wait_until(addr: *i64, expected: i64, deadline: *os_shared.Timespec) i64 {
     if (deadline == nil || deadline.sec < 0 || deadline.nsec < 0 || deadline.nsec >= 1000000000) { ret EINVAL; }
     for {
-        var now: timespec;
+        var now:     timespec;
         val clocked: i64 = clock_gettime(CLOCK_MONOTONIC, ?now);
         if (clocked < 0) { ret clocked; }
         val left_ns: i64 = (deadline.sec - now.tv_sec) * 1000000000 + (deadline.nsec - now.tv_nsec);
         if (left_ns <= 0) { ret ETIMEDOUT; }
-        val ms: i64 = (left_ns + 999999) / 1000000;
+        val ms:     i64 = (left_ns + 999999) / 1000000;
         val result: i64 = syscall3(SYS_FUTEX_WAIT, addr::usize, expected::usize, ms::usize);
         if (result == EAGAIN || result == EINTR) { ret 0; }
         # an absolute deadline is checked again after a relative kernel timeout.
@@ -1272,12 +1318,14 @@ pub fun thread_wait_until(addr: *i64, expected: i64, deadline: *os_shared.Timesp
     ret ETIMEDOUT;
 }
 
-pub fun thread_wake(addr: *i64) i64 { ret syscall2(SYS_FUTEX_WAKE, addr::usize, 1); }
+pub fun thread_wake(addr: *i64) i64 {
+    ret syscall2(SYS_FUTEX_WAKE, addr::usize, 1);
+}
 
 # the block in the FS base (fs:[0] holds its own address)
 pub fun thread_block() *os_shared.ThreadBlock {
     var block: usize = 0;
-    asm x86_64 {
+    asm x86-64 {
         mov rax, qword fs:[0]
         mov {block}, rax
     }
@@ -1286,7 +1334,12 @@ pub fun thread_block() *os_shared.ThreadBlock {
 
 pub fun thread_block_enter(block: *os_shared.ThreadBlock) i64 {
     thread_block_prepare(block);
-    ret syscall1(SYS_SET_FSBASE, block::usize);
+    val result: i64 = syscall1(SYS_SET_FSBASE, block::usize);
+    if (result == 0) {
+        tls_anchor      = 1;
+        tls_zero_anchor = 0;
+    }
+    ret result;
 }
 
 pub fun stack_bounds(low: *usize, high: *usize) bool {
@@ -1308,9 +1361,9 @@ val SYS_QUEUE_CTL:    usize = 86;
 val SYS_QUEUE_WAIT:   usize = 87;
 val SYS_QUEUE_WAKE:   usize = 88;
 val SYS_SOCK_STATUS:  usize = 89;
-val QUEUE_ADD: usize = 1;
-val QUEUE_DEL: usize = 2;
-val QUEUE_MOD: usize = 3;
+val QUEUE_ADD:        usize = 1;
+val QUEUE_DEL:        usize = 2;
+val QUEUE_MOD:        usize = 3;
 
 pub val IO_EVENT_READ:   u32 = 0x01;
 pub val IO_EVENT_WRITE:  u32 = 0x02;
@@ -1331,7 +1384,6 @@ pub fun io_queue_create(queue: *os_shared.IoQueue) i64 {
     queue.handle       = (-1)::isize::usize;
     queue.wake         = (-1)::isize::usize;
     queue.wake_pending = 0;
-    queue.wakes_posted = 0;
     val q: i64 = syscall0(SYS_QUEUE_CREATE);
     if (q < 0) { ret q; }
     queue.handle = q::usize;
@@ -1376,9 +1428,9 @@ pub fun io_queue_poll(queue: *os_shared.IoQueue, completions: *IoCompletion, cap
     var remaining: usize = result::usize;
     for (remaining > 0) {
         remaining = remaining - 1;
-        val raw: usize = completions::usize + remaining * 16;
+        val raw:     usize = completions::usize + remaining * 16;
         val context: usize = (@(raw::*u64))::usize;
-        var events: u32 = @((raw + 8)::*u32);
+        var events:  u32   = @((raw + 8)::*u32);
         if (context == 0) {
             events = IO_EVENT_WAKE;
             # taken before the caller looks for work, so a later request posts again
@@ -1407,7 +1459,6 @@ pub fun io_queue_wake(queue: *os_shared.IoQueue) i64 {
         os_shared.io_wake_harvested(queue);
         ret result;
     }
-    os_shared.io_wake_posted(queue);
     ret 0;
 }
 
@@ -1460,10 +1511,7 @@ pub val SOCKADDR_IN_SIZE:      usize = 16;
 pub val SOCKADDR_IN6_SIZE:     usize = 28;
 pub val SOCKADDR_STORAGE_SIZE: usize = 128;
 
-pub rec IoVector {
-    data:   *u8;
-    length: usize;
-}
+fwd IoVector: os_shared.IoVector;
 
 pub val MSG_CTRUNC:             i32   = 0x8;
 pub val MSG_CMSG_CLOEXEC:       i32   = 0x40000000;
@@ -1473,24 +1521,34 @@ pub val SCM_PIDFD:              i32   = 4;
 pub val SCM_MAX_FD:             usize = 253;
 pub val LOCAL_CONTROL_CAPACITY: usize = 1088;
 
-pub fun sock_send(fd: usize, buf: *u8, len: usize) i64 { ret syscall5(SYS_SENDTO, fd, buf::usize, len, 0, 0); }
-pub fun sock_recv(fd: usize, buf: *u8, len: usize) i64 { ret syscall5(SYS_RECVFROM, fd, buf::usize, len, 0, 0); }
-pub fun sock_peek_readable(fd: usize) i64 { ret syscall2(SYS_SOCK_STATUS, fd, 1); }
+pub fun sock_send(fd: usize, buf: *u8, len: usize) i64 {
+    ret syscall5(SYS_SENDTO, fd, buf::usize, len, 0, 0);
+}
+
+pub fun sock_recv(fd: usize, buf: *u8, len: usize) i64 {
+    ret syscall5(SYS_RECVFROM, fd, buf::usize, len, 0, 0);
+}
+
+pub fun sock_peek_readable(fd: usize) i64 {
+    ret syscall2(SYS_SOCK_STATUS, fd, 1);
+}
+
 pub fun sock_write_vector(fd: usize, vectors: *IoVector, count: usize) i64 {
-    var total: i64 = 0;
-    var i: usize = 0;
+    var total: i64   = 0;
+    var i:     usize = 0;
     for (i < count) {
         val v: *IoVector = (vectors::usize + i * $size_of(IoVector)::usize)::*IoVector;
-        val r: i64 = sock_send(fd, v.data, v.length);
+        val r: i64       = sock_send(fd, v.data, v.length);
         if (r < 0) {
             if (total > 0) { ret total; }
             ret r;
         }
         total = total + r;
-        i = i + 1;
+        i     = i + 1;
     }
     ret total;
 }
+
 # one datagram from the first vector (MachOS has no control messages)
 pub fun sock_send_message(fd: usize, vectors: *IoVector, vector_count: usize, address: *u8, address_length: u32, control: *u8, control_length: usize) i64 {
     if (vector_count != 1 || control_length != 0) { ret ENOTSUP; }
@@ -1499,14 +1557,17 @@ pub fun sock_send_message(fd: usize, vectors: *IoVector, vector_count: usize, ad
 
 # MachOS returns the peer and destination alongside the copied byte count.
 pub fun sock_receive_message(fd: usize, vectors: *IoVector, vector_count: usize, address: *u8, address_length: *u32, control: *u8, control_length: *usize, flags: *i32) i64 {
-    if (vectors == nil || vector_count != 1) { ret ENOTSUP; }
+    if (vectors == nil || vector_count != 1)                               { ret ENOTSUP; }
     if (address != nil && (address_length == nil || @address_length < 16)) { ret EINVAL; }
-    var meta: [32]u8;
+    var meta:     [32]u8;
     val received: i64 = syscall4(92, fd, vectors.data::usize, vectors.length, (?meta[0])::usize);
     if (received < 0) { ret received; }
     if (address != nil) {
         var i: usize = 0;
-        for (i < 16) { address[i] = meta[i]; i = i + 1; }
+        for (i < 16) {
+            address[i] = meta[i];
+            i          = i + 1;
+        }
         @address_length = 16;
     }
     if (flags != nil) { @flags = (@((?meta[24])::*u64))::i32; }
@@ -1515,17 +1576,31 @@ pub fun sock_receive_message(fd: usize, vectors: *IoVector, vector_count: usize,
         @control_length = 0;
         if (control != nil && capacity >= 8) {
             var i: usize = 0;
-            for (i < 8) { control[i] = meta[16 + i]; i = i + 1; }
+            for (i < 8) {
+                control[i] = meta[16 + i];
+                i          = i + 1;
+            }
             @control_length = 8;
         }
     }
     ret received;
 }
 
-pub fun sock_recv_close_rights(fd: usize, buffer: *u8, length: usize, address: *u8, address_length: *u32, control: *u8, capacity: usize) i64 { ret ENOSYS; }
-pub fun local_stream_recv(fd: usize, buffer: *u8, length: usize) i64 { ret ENOSYS; }
-pub fun sock_connect_status(fd: usize) i64 { ret syscall2(SYS_SOCK_STATUS, fd, 0); }
-pub fun sock_close(fd: usize) i64 { ret close(fd::isize::i32); }
+pub fun sock_recv_close_rights(fd: usize, buffer: *u8, length: usize, address: *u8, address_length: *u32, control: *u8, capacity: usize) i64 {
+    ret ENOSYS;
+}
+
+pub fun local_stream_recv(fd: usize, buffer: *u8, length: usize) i64 {
+    ret ENOSYS;
+}
+
+pub fun sock_connect_status(fd: usize) i64 {
+    ret syscall2(SYS_SOCK_STATUS, fd, 0);
+}
+
+pub fun sock_close(fd: usize) i64 {
+    ret close(fd::isize::i32);
+}
 
 pub fun sock_create(domain: i32, typ: i32, protocol: i32, out: *usize) i64 {
     ret sock_create_flags(domain, typ, protocol, false, false, out);
@@ -1535,7 +1610,7 @@ pub fun sock_create_flags(domain: i32, typ: i32, protocol: i32, nonblocking: boo
     if (out == nil) { ret EINVAL; }
     @out = (-1)::isize::usize;
     var native_type: i32 = typ;
-    if (nonblocking) { native_type = native_type | SOCK_NONBLOCK; }
+    if (nonblocking)     { native_type = native_type | SOCK_NONBLOCK; }
     if (non_inheritable) { native_type = native_type | O_CLOEXEC; }
     val raw: i64 = syscall3(SYS_SOCKET, domain::u32::usize, native_type::u32::usize, protocol::u32::usize);
     if (raw < 0) { ret raw; }
@@ -1543,8 +1618,13 @@ pub fun sock_create_flags(domain: i32, typ: i32, protocol: i32, nonblocking: boo
     ret 0;
 }
 
-pub fun sock_bind(fd: usize, addr: *u8, addrlen: usize) i64 { ret syscall3(SYS_BIND, fd, addr::usize, addrlen); }
-pub fun sock_listen(fd: usize, backlog: i32) i64 { ret syscall2(SYS_LISTEN, fd, backlog::u32::usize); }
+pub fun sock_bind(fd: usize, addr: *u8, addrlen: usize) i64 {
+    ret syscall3(SYS_BIND, fd, addr::usize, addrlen);
+}
+
+pub fun sock_listen(fd: usize, backlog: i32) i64 {
+    ret syscall2(SYS_LISTEN, fd, backlog::u32::usize);
+}
 
 pub fun sock_accept(fd: usize, addr: *u8, addrlen: *u32, out: *usize) i64 {
     ret sock_accept_flags(fd, addr, addrlen, false, false, out);
@@ -1554,15 +1634,18 @@ pub fun sock_accept_flags(fd: usize, addr: *u8, addrlen: *u32, nonblocking: bool
     if (out == nil) { ret EINVAL; }
     @out = (-1)::isize::usize;
     var flags: usize = 0;
-    if (nonblocking) { flags = flags | SOCK_NONBLOCK::usize; }
+    if (nonblocking)     { flags = flags | SOCK_NONBLOCK::usize; }
     if (non_inheritable) { flags = flags | O_CLOEXEC::usize; }
     val raw: i64 = syscall3(SYS_ACCEPT4, fd, addr::usize, flags);
-    if (raw < 0) { ret raw; }
+    if (raw < 0)                       { ret raw; }
     if (addr != nil && addrlen != nil) { @addrlen = 16; }
     @out = raw::usize;
     ret 0;
 }
-pub fun sock_connect(fd: usize, addr: *u8, addrlen: usize) i64 { ret syscall3(SYS_CONNECT, fd, addr::usize, addrlen); }
+
+pub fun sock_connect(fd: usize, addr: *u8, addrlen: usize) i64 {
+    ret syscall3(SYS_CONNECT, fd, addr::usize, addrlen);
+}
 
 pub fun sock_sendto(fd: usize, buf: *u8, len: usize, flags: i32, addr: *u8, addrlen: usize) i64 {
     ret syscall5(SYS_SENDTO, fd, buf::usize, len, addr::usize, addrlen);
@@ -1572,7 +1655,9 @@ pub fun sock_recvfrom(fd: usize, buf: *u8, len: usize, flags: i32, addr: *u8, ad
     ret syscall5(SYS_RECVFROM, fd, buf::usize, len, addr::usize, addrlen::usize);
 }
 
-pub fun sock_shutdown(fd: usize, how: i32) i64 { ret syscall2(SYS_SHUTDOWN, fd, how::u32::usize); }
+pub fun sock_shutdown(fd: usize, how: i32) i64 {
+    ret syscall2(SYS_SHUTDOWN, fd, how::u32::usize);
+}
 
 # socket options: linux's numbers and value shapes (an int, a struct
 # timeval for SO_RCVTIMEO, a struct linger) onto MachOS's SETSOCKOPT and
@@ -1602,13 +1687,15 @@ pub fun sock_setopt(fd: usize, level: i32, opt: i32, value: *u8, vallen: usize) 
     var v: usize = 0;
     if (m == MACHOS_SO_RCVTIMEO) {
         if (vallen < 16) { ret EINVAL; }
-        val sec: i64 = @(value::*i64);
+        val sec:  i64 = @(value::*i64);
         val usec: i64 = @((value::usize + 8)::*i64);
         v = (sec * 1000 + usec / 1000)::usize;
-    } or (m == 8) {
+    }
+    or (m == 8) {
         if (vallen < 8) { ret EINVAL; }
         v = ((@(value::*i32))::u32::usize << 32) | (@((value::usize + 4)::*i32))::u32::usize;
-    } or {
+    }
+    or {
         if (vallen < 4) { ret EINVAL; }
         v = (@(value::*i32))::u32::usize;
     }
@@ -1623,18 +1710,20 @@ pub fun sock_getopt(fd: usize, level: i32, opt: i32, value: *u8, vallen: *u32) i
     if (got < 0) { ret got; }
     if (m == MACHOS_SO_RCVTIMEO) {
         if (@vallen < 16) { ret EINVAL; }
-        @(value::*i64) = got / 1000;
+        @(value::*i64)              = got / 1000;
         @((value::usize + 8)::*i64) = (got % 1000) * 1000;
-        @vallen = 16;
-    } or (m == 8) {
+        @vallen                     = 16;
+    }
+    or (m == 8) {
         if (@vallen < 8) { ret EINVAL; }
-        @(value::*i32) = (got::u64 >> 32)::i32;
+        @(value::*i32)              = (got::u64 >> 32)::i32;
         @((value::usize + 4)::*i32) = (got::u64 & 0xFFFFFFFF)::i32;
-        @vallen = 8;
-    } or {
+        @vallen                     = 8;
+    }
+    or {
         if (@vallen < 4) { ret EINVAL; }
         @(value::*i32) = got::i32;
-        @vallen = 4;
+        @vallen        = 4;
     }
     ret 0;
 }
@@ -1660,7 +1749,9 @@ pub fun sock_inheritable(fd: usize, out: *bool) i64 {
     ret 0;
 }
 
-pub fun sock_set_rcvtimeo(fd: usize, ms: u64) i64 { ret syscall3(SYS_SETSOCKOPT, fd, MACHOS_SO_RCVTIMEO, ms::usize); }
+pub fun sock_set_rcvtimeo(fd: usize, ms: u64) i64 {
+    ret syscall3(SYS_SETSOCKOPT, fd, MACHOS_SO_RCVTIMEO, ms::usize);
+}
 
 # dns
 pub val DNS_HOSTS_PATH: str = "/etc/hosts";
@@ -1668,31 +1759,31 @@ pub val DNS_HOSTS_PATH: str = "/etc/hosts";
 # errors
 
 pub fun error_kind(code: i64) io_error.Kind {
-    if (code == EINTR)                                                    { ret io_error.INTERRUPTED; }
-    or (code == EAGAIN)                                                   { ret io_error.WOULD_BLOCK; }
-    or (code == ETIMEDOUT)                                                { ret io_error.TIMEOUT; }
-    or (code == ECANCELED)                                                { ret io_error.CANCELLED; }
-    or (code == ECONNREFUSED)                                             { ret io_error.REFUSED; }
-    or (code == ECONNRESET)                                               { ret io_error.RESET; }
-    or (code == ECONNABORTED)                                             { ret io_error.ABORTED; }
-    or (code == EBADF || code == EPIPE || code == ENOTCONN)               { ret io_error.CLOSED; }
-    or (code == EADDRINUSE)                                               { ret io_error.ADDRESS_IN_USE; }
-    or (code == ENETUNREACH || code == EHOSTUNREACH)                      { ret io_error.UNREACHABLE; }
-    or (code == EACCES || code == EPERM)                                  { ret io_error.PERMISSION; }
+    if (code == EINTR)                                                        { ret io_error.INTERRUPTED; }
+    or (code == EAGAIN)                                                       { ret io_error.WOULD_BLOCK; }
+    or (code == ETIMEDOUT)                                                    { ret io_error.TIMEOUT; }
+    or (code == ECANCELED)                                                    { ret io_error.CANCELLED; }
+    or (code == ECONNREFUSED)                                                 { ret io_error.REFUSED; }
+    or (code == ECONNRESET)                                                   { ret io_error.RESET; }
+    or (code == ECONNABORTED)                                                 { ret io_error.ABORTED; }
+    or (code == EBADF || code == EPIPE || code == ENOTCONN)                   { ret io_error.CLOSED; }
+    or (code == EADDRINUSE)                                                   { ret io_error.ADDRESS_IN_USE; }
+    or (code == ENETUNREACH || code == EHOSTUNREACH)                          { ret io_error.UNREACHABLE; }
+    or (code == EACCES || code == EPERM)                                      { ret io_error.PERMISSION; }
     or (code == ENOMEM || code == ENFILE || code == EMFILE || code == ENOSPC) { ret io_error.RESOURCE_EXHAUSTED; }
-    or (code == EINVAL)                                                   { ret io_error.INVALID; }
-    or (code == ENOTSUP || code == ENOSYS)                                { ret io_error.UNSUPPORTED; }
-    or (code == ENOENT)                                                   { ret io_error.NOT_FOUND; }
-    or (code == EEXIST)                                                   { ret io_error.EXISTS; }
-    or (code == ENOTDIR)                                                  { ret io_error.NOT_DIRECTORY; }
-    or (code == EISDIR)                                                   { ret io_error.IS_DIRECTORY; }
-    or (code == ENOTEMPTY)                                                { ret io_error.NOT_EMPTY; }
-    or (code == ENAMETOOLONG)                                             { ret io_error.NAME_TOO_LONG; }
-    or (code == EBUSY)                                                    { ret io_error.BUSY; }
-    or (code == EIO)                                                      { ret io_error.IO; }
-    or (code == ERANGE)                                                   { ret io_error.RANGE; }
-    or (code == ECHILD)                                                   { ret io_error.NO_CHILD; }
-    or (code == ELOOP)                                                    { ret io_error.LOOP; }
+    or (code == EINVAL)                                                       { ret io_error.INVALID; }
+    or (code == ENOTSUP || code == ENOSYS)                                    { ret io_error.UNSUPPORTED; }
+    or (code == ENOENT)                                                       { ret io_error.NOT_FOUND; }
+    or (code == EEXIST)                                                       { ret io_error.EXISTS; }
+    or (code == ENOTDIR)                                                      { ret io_error.NOT_DIRECTORY; }
+    or (code == EISDIR)                                                       { ret io_error.IS_DIRECTORY; }
+    or (code == ENOTEMPTY)                                                    { ret io_error.NOT_EMPTY; }
+    or (code == ENAMETOOLONG)                                                 { ret io_error.NAME_TOO_LONG; }
+    or (code == EBUSY)                                                        { ret io_error.BUSY; }
+    or (code == EIO)                                                          { ret io_error.IO; }
+    or (code == ERANGE)                                                       { ret io_error.RANGE; }
+    or (code == ECHILD)                                                       { ret io_error.NO_CHILD; }
+    or (code == ELOOP)                                                        { ret io_error.LOOP; }
     ret io_error.OTHER;
 }
 
@@ -1744,4 +1835,231 @@ pub fun error_message(code: i64) str {
     or (code == ECANCELED)    { ret "cancelled"; }
     or (code == EINPROGRESS)  { ret "in progress"; }
     ret "unknown error";
+}
+
+# Map a secret region with a guard page on either side. MachOS cannot lock it.
+pub fun map_secret(span: usize, page: usize, out: *ptr, locking: *bool) i64 {
+    @locking = false;
+    val total: usize = span + 2 * page;
+    val base:  ptr   = allocate(total);
+    if (base == nil) { ret ENOMEM; }
+    val tail:   ptr = (base::usize + page + span)::ptr;
+    var status: i64 = protect(base, page, 0);
+    if (status == 0) { status = protect(tail, page, 0); }
+    if (status < 0) {
+        deallocate(base, total);
+        ret status;
+    }
+    @out = (base::usize + page)::ptr;
+    ret 0;
+}
+
+fun environment(envp: os_shared.Environment) **u8 {
+    if (sel envp.given) { ret envp.given; }
+    ret environ();
+}
+
+pub fun map_alignment() usize {
+    ret page_size();
+}
+
+fwd MemoryLimit: os_shared.MemoryLimit;
+
+pub fun locked_memory_limit(out: *MemoryLimit) i64 {
+    ret ENOTSUP;
+}
+
+pub fun thread_priority() i64 {
+    ret ENOTSUP;
+}
+
+pub fun set_thread_priority(priority: u8) i64 {
+    ret ENOTSUP;
+}
+
+pub fun write_vector(fd: i32, vectors: *os_shared.IoVector, count: usize) i64 {
+    var total: i64   = 0;
+    var i:     usize = 0;
+    for (i < count) {
+        val n: i64 = write(fd, vectors[i].data, vectors[i].length);
+        if (n < 0) {
+            if (total == 0) { ret n; }
+            ret total;
+        }
+        total = total + n;
+        if (n::usize < vectors[i].length) { brk; }
+        i = i + 1;
+    }
+    ret total;
+}
+
+#[testing]
+pub fun scratch_make(scratch: *os_shared.Scratch) i64 {
+    ret os_shared.scratch_create(scratch, os_shared.ScratchHost{
+        temp_dir: temp_dir, random_fill: random_fill, make_dir: make_dir,
+        mode:     0o700, here: AT_FDCWD, exists: EEXIST, too_long: ENAMETOOLONG
+    });
+}
+
+pub val CONNECT_PENDING: i64 = 1;
+
+pub fun sock_set_nonblocking(fd: usize, enabled: bool) i64 {
+    val flags: i64 = syscall3(34, fd, 3, 0);
+    if (flags < 0) { ret flags; }
+    var wanted: i64 = flags & ~(O_NONBLOCK::i64);
+    if (enabled) { wanted = flags | O_NONBLOCK::i64; }
+    ret syscall3(34, fd, 4, wanted::usize);
+}
+
+pub fun sock_connect_begin(fd: usize, addr: *u8, addrlen: usize) i64 {
+    val status: i64 = sock_connect(fd, addr, addrlen);
+    if (status == EINPROGRESS || status == EINTR) { ret CONNECT_PENDING; }
+    ret status;
+}
+
+pub fun sock_connect_poll(fd: usize) i64 {
+    val status: i64 = sock_connect_status(fd);
+    if (status == EINPROGRESS) { ret CONNECT_PENDING; }
+    ret status;
+}
+
+pub fun open_native(dirfd: i32, path: *u8, flags: i32, mode: i32) i64 {
+    ret open(dirfd, path, flags, mode);
+}
+
+pub fun set_mode_at_native(dirfd: i32, name: *u8, mode: i32) i64 {
+    ret set_mode_at(dirfd, name, mode);
+}
+
+pub fun identity_at_native(dirfd: i32, path: *u8, out: *identities.Identity) i64 {
+    ret identity_at(dirfd, path, out);
+}
+
+pub fun retain_identity_at_native(dirfd: i32, path: *u8, access: identities.Access, out: *identities.Identity) i64 {
+    ret retain_identity_at(dirfd, path, access, out);
+}
+
+pub fun stat_path_native(dirfd: i32, path: *u8, st: *stat_t, flags: i32) i64 {
+    ret stat_path(dirfd, path, st, flags);
+}
+
+pub fun unlink_native(dirfd: i32, path: *u8, flags: i32) i64 {
+    ret unlink(dirfd, path, flags);
+}
+
+pub fun rename_native(olddir: i32, oldpath: *u8, newdir: i32, newpath: *u8) i64 {
+    ret rename(olddir, oldpath, newdir, newpath);
+}
+
+pub fun symlink_native(target: *u8, linkpath: *u8) i64 {
+    ret symlink(target, linkpath);
+}
+
+pub fun make_dir_native(dirfd: i32, path: *u8, mode: i32) i64 {
+    ret make_dir(dirfd, path, mode);
+}
+
+pub fun access_native(dirfd: i32, path: *u8, mode: i32, flags: i32) i64 {
+    ret access(dirfd, path, mode, flags);
+}
+
+pub fun spawn_native(pathname: *u8, argv: **u8, envp: os_shared.Environment) i64 {
+    ret spawn(pathname, argv, envp);
+}
+
+pub fun spawn_in_native(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8) i64 {
+    ret spawn_in(pathname, argv, envp, cwd);
+}
+
+pub fun spawn_redirected_native(pathname: *u8, argv: **u8, envp: os_shared.Environment, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
+    ret spawn_redirected(pathname, argv, envp, stdin_fd, stdout_fd, stderr_fd);
+}
+
+pub fun spawn_redirected_in_native(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
+    ret spawn_redirected_in(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd);
+}
+
+pub fun spawn_redirected_in_grouped_native(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
+    ret spawn_redirected_in_grouped(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd);
+}
+
+pub fun getcwd_native(buf: *u8, size: usize) i64 {
+    ret getcwd(buf, size);
+}
+
+pub fun getenv_native(name: *u8, buf: *u8, cap: usize) i64 {
+    ret getenv(name, buf, cap);
+}
+
+pub fun environ_native() **u8 {
+    ret environ();
+}
+
+pub fun temp_dir(buf: *u8, capacity: usize) i64 {
+    val n: i64 = getenv("TMPDIR", buf, capacity);
+    if (n > 0) {
+        if (n::usize >= capacity) { ret ENAMETOOLONG; }
+        ret n;
+    }
+    if (capacity < 5) { ret ENAMETOOLONG; }
+    buf[0] = '/';
+    buf[1] = 't';
+    buf[2] = 'm';
+    buf[3] = 'p';
+    buf[4] = 0;
+    ret 4;
+}
+
+pub fun stat_birth(st: *stat_t, sec: *i64, nsec: *i64) bool {
+    ret false;
+}
+
+# Local-exec TLS lives below FS, separate from the ThreadBlock. Page-aligned
+# anchors keep both template sections present and set a page-sized TLS floor.
+#[thread]
+#[align(4096)]
+var tls_anchor:      u8 = 1;
+#[thread]
+var tls_zero_anchor: u8;
+
+#[symbol("__run_start_.tdata")]
+ext var tls_start:     u8;
+#[symbol("__run_stop_.tdata")]
+ext var tls_data_stop: u8;
+#[symbol("__run_stop_.tbss")]
+ext var tls_stop:      u8;
+
+fun tls_span() usize {
+    ret (((?tls_stop)::usize - (?tls_start)::usize) + 4095) & ~(4095::usize);
+}
+
+fun tls_prepare(block: *os_shared.ThreadBlock) {
+    val span: usize = tls_span();
+    val base: *u8   = (block::usize - span)::*u8;
+    var i:    usize = 0;
+    for (i < span) {
+        base[i] = 0;
+        i       = i + 1;
+    }
+    val size: usize = (?tls_data_stop)::usize - (?tls_start)::usize;
+    i = 0;
+    for (i < size) {
+        base[i] = (?tls_start)[i];
+        i       = i + 1;
+    }
+}
+
+pub fun main_thread_block() *os_shared.ThreadBlock {
+    val span: usize = tls_span();
+    val area: ptr   = allocate(span + 4096);
+    if (area == nil) { ret nil; }
+    val block: *os_shared.ThreadBlock = (area::usize + span)::*os_shared.ThreadBlock;
+    tls_prepare(block);
+    ret block;
+}
+
+pub fun thread_exit_wipe() {
+    val block: *os_shared.ThreadBlock = thread_block();
+    val span:  usize                  = tls_span();
+    $zeroize((block::usize - span)::*u8, span);
 }

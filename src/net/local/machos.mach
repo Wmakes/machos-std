@@ -1,0 +1,70 @@
+# MachOS has no local-domain sockets. Refuse before acquiring a resource.
+use std.net.local.endpoint;
+use std.net.local.types;
+use native: std.system.os.machos;
+use std.types.bool.bool;
+use std.types.size.usize;
+
+pub fun cleanup_listener(listener: *types.Listener) i64 {
+    ret native.ENOTSUP;
+}
+
+pub fun create_stream(value: endpoint.Endpoint, asynchronous: bool, handle: *usize) i64 {
+    ret native.ENOTSUP;
+}
+
+pub fun connect_start(handle: usize, value: endpoint.Endpoint) i64 {
+    ret native.ENOTSUP;
+}
+
+pub fun connect_begin(handle: usize, value: endpoint.Endpoint) i64 {
+    ret native.ENOTSUP;
+}
+
+pub fun bind(listener: *types.Listener, value: endpoint.Endpoint, options: types.BindOptions) i64 {
+    ret native.ENOTSUP;
+}
+
+pub fun start_listener(listener: *types.Listener, backlog: i32) i64 {
+    ret native.ENOTSUP;
+}
+
+pub fun listen(listener: *types.Listener, value: endpoint.Endpoint, options: types.ListenOptions) i64 {
+    ret native.ENOTSUP;
+}
+
+pub fun connect(stream: *types.Stream, value: endpoint.Endpoint, asynchronous: bool) i64 {
+    ret native.ENOTSUP;
+}
+
+pub fun accept(listener: *types.Listener, stream: *types.Stream, asynchronous: bool) i64 {
+    ret native.ENOTSUP;
+}
+
+pub fun read(handle: usize, buffer: *u8, length: usize) i64 {
+    ret native.ENOTSUP;
+}
+
+pub fun write(handle: usize, buffer: *u8, length: usize) i64 {
+    ret native.ENOTSUP;
+}
+
+pub fun shutdown_write(handle: usize) i64 {
+    ret native.ENOTSUP;
+}
+
+pub fun peer_identity(handle: usize, server_side: bool, identity: *types.PeerIdentity) i64 {
+    ret native.ENOTSUP;
+}
+
+pub fun rename(listener: *types.Listener, replacement: endpoint.Endpoint) i64 {
+    ret native.ENOTSUP;
+}
+
+pub fun close_stream(handle: usize, server_side: bool) i64 {
+    ret native.ENOTSUP;
+}
+
+pub fun close_listener(listener: *types.Listener) i64 {
+    ret native.ENOTSUP;
+}

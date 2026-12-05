@@ -7,17 +7,19 @@
 #   1. keeps argc, argv and envp
 #   2. calls _rt_init to store envp into the OS layer
 #   3. calls user-supplied `main(argc, argv)`
-#   4. exits with the code main returned
+#   4. wipes thread-local storage and exits with the code main returned
 #
 # user code must define:
 #   #[symbol("main")]
 #   fun main(argc: i64, argv: **u8) i64 { ... }
 
-use os: std.system.os.machos;
+use std.runtime.native.view;
+use os:        std.system.os.machos;
 use os_shared: std.system.os.shared;
 use std.system.panic.panic;
+use std.types.size.usize;
 
-$if (!($mach.build.os == $mach.os.freestanding && $mach.build.platform == "machos")) {
+$if (!($mach.build.sys == $mach.sys.freestanding && $mach.build.platform == "machos")) {
     $error("std.runtime.machos needs the machos platform");
 }
 
@@ -28,21 +30,20 @@ var _rt_argv: u64 = 0;
 #[symbol("_rt_envp")]
 var _rt_envp: u64 = 0;
 
-# the main thread's block (its FS base); spawned threads get theirs from
-# the OS layer
-var main_block: os_shared.ThreadBlock;
-
 #[symbol("_rt_init")]
 fun _rt_init() {
     os._envp = _rt_envp;
-    if (os.thread_block_enter(?main_block) < 0) {
+    val block: *os_shared.ThreadBlock = os.main_thread_block();
+    if (block == nil) { panic("std.runtime: TLS allocation failed"); }
+    if (os.thread_block_enter(block) < 0) {
         panic("std.runtime: the main thread's block could not be installed\n");
     }
 }
 
+#[naked]
 #[symbol("_start")]
 pub fun _start() {
-    asm x86_64 {
+    asm x86-64 {
         mov [_rt_argc], rdi
         mov [_rt_argv], rsi
         mov [_rt_envp], rdx
@@ -54,8 +55,18 @@ pub fun _start() {
         mov rsi, [_rt_argv]
         call main
 
-        mov rdi, rax      # exit code from main
-        mov rax, 0        # MachOS EXIT
-        syscall
+        mov rdi, rax
+        call _rt_exit
     }
+}
+
+pub fun native_args() view.Args {
+    ret view.Args{count: _rt_argc::usize, argv: _rt_argv::**u8};
+}
+
+#[symbol("_rt_exit")]
+#[noreturn]
+fun rt_exit(code: i64) {
+    os.thread_exit_wipe();
+    os.terminate(code);
 }
