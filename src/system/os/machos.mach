@@ -911,6 +911,15 @@ pub fun terminate_group(pgid: i64) i64 {
     ret syscall2(SYS_KILL, (0 - pgid)::usize, SIGKILL);
 }
 
+pub fun kill_group(pgid: i64) i64 {
+    ret terminate_group(pgid);
+}
+
+pub fun probe_group(pgid: i64) i64 {
+    if (pgid <= 0) { ret EINVAL; }
+    ret syscall2(SYS_KILL, (0 - pgid)::usize, 0);
+}
+
 # a nil-ended array of strings as MachOS takes them: each one ending in NUL,
 # one after the other
 # ---

@@ -1,5 +1,7 @@
 # bounded caller-owned worker pool
 
+#[testing]
+use io_error: std.io.error;
 use std.chrono.time;
 use std.sync.atomic;
 use std.system.capability;
@@ -598,6 +600,7 @@ fun priority_task(context: ptr) bool {
 
 test worker_pool__a_background_config_runs_every_worker_at_background {
     if (!native_threads_supported()) { ret 77; }
+    if (os.error_kind(os.thread_priority()) == io_error.UNSUPPORTED) { ret 77; }
     var queue_storage: [4]Task;
     var threads:       [2]thread.Thread;
     var workers:       [2]Worker;

@@ -816,6 +816,11 @@ pub fun kill_group(child: Child) err[Error] {
         if (killed == windows.ESRCH) { ret err[Error].ok{}; }
         ret terminated(killed, child);
     }
+    $or (capability.MACHOS) {
+        val killed: i64 = machos.kill_group(child.pgid);
+        if (killed == machos.ESRCH) { ret err[Error].ok{}; }
+        ret terminated(killed, child);
+    }
     $or {
         ret err[Error].err{Error.unsupported{}};
     }
@@ -845,6 +850,10 @@ pub fun group_alive(child: Child) res[bool, Error] {
     $or ($mach.build.sys == $mach.sys.windows) {
         probed = windows.probe_group(child.pgid);
         absent = windows.ESRCH;
+    }
+    $or (capability.MACHOS) {
+        probed = machos.probe_group(child.pgid);
+        absent = machos.ESRCH;
     }
     $or {
         ret res[bool, Error].err{Error.unsupported{}};
@@ -1666,6 +1675,9 @@ test terminate_group__kills_a_grandchild {
                 $or ($mach.build.sys == $mach.sys.darwin) {
                     if (darwin.getpgid(grandchild) < 0) { grandchild_gone = 1; }
                 }
+                $or (capability.MACHOS) {
+                    if (machos.getpgid(grandchild) < 0) { grandchild_gone = 1; }
+                }
             }
             if (shell_reaped == 0 || grandchild_gone == 0) { os.sleep(20000000); }
         }
@@ -2268,6 +2280,9 @@ test wait_within__expired_deadline_terminates_and_reaps {
             $or ($mach.build.sys == $mach.sys.darwin) {
                 if (darwin.getpgid(grandchild) < 0) { gone = true; }
             }
+            $or (capability.MACHOS) {
+                if (machos.getpgid(grandchild) < 0) { gone = true; }
+            }
             if (!gone) { os.sleep(2000000); }
         }
     }
@@ -2347,6 +2362,10 @@ test spawn_with_options__applies_the_directory_the_redirection_and_the_group {
         argv[0] = ("/bin/sh")::usize;
         argv[1] = ("-c")::usize;
         argv[2] = ("pwd && { IFS= read _ || :; }")::usize;
+        $if (capability.MACHOS) {
+            # cat keeps the child alive until the redirected stdin closes.
+            argv[2] = ("pwd; cat")::usize;
+        }
         argv[3] = 0;
         var options: SpawnOptions = spawn_options();
         options.cwd     = "/";
@@ -2369,6 +2388,9 @@ test spawn_with_options__applies_the_directory_the_redirection_and_the_group {
         }
         $or ($mach.build.sys == $mach.sys.darwin) {
             native_pgid = darwin.getpgid(child.pid);
+        }
+        $or (capability.MACHOS) {
+            native_pgid = machos.getpgid(child.pid);
         }
         os.close(in_fds[1]);
         var out:   [8]u8;

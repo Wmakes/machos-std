@@ -473,6 +473,17 @@ test tcp__local_and_remote_endpoints_agree_in_both_families {
         # wine's ipv6 loopback is unreliable, so only the ipv4 half runs there
         if (windows.running_under_wine()) { ret 0; }
     }
+    $if (capability.MACHOS) {
+        # MachOS exposes IPv4 sockets only; require an explicit IPv6 refusal.
+        val unsupported: res[Listener, io_error.Error] = listen(ip.endpoint_v6(ip.ipv6_loopback(), 0, 0), 1);
+        if (sel unsupported.ok) {
+            var unexpected: Listener = unsupported.ok;
+            listener_close(?unexpected);
+            ret 11;
+        }
+        if (unsupported.err.kind != io_error.UNSUPPORTED) { ret 12; }
+        ret 0;
+    }
     val v6: i32 = endpoints_agree(ip.endpoint_v6(ip.ipv6_loopback(), 0, 0));
     if (v6 != 0) { ret 10 + v6; }
     ret 0;
@@ -615,7 +626,7 @@ test tcp__read_timeout_bounds_a_blocking_read {
 test tcp__listeners_with_reuse_port_share_one_port {
     val shared:   ListenOptions = ListenOptions{bind: socket_api.BindOptions{reuse_address: true, reuse_port: true}, backlog: 16};
     val any_port: ip.Endpoint   = ip.endpoint(127, 0, 0, 1, 0);
-    $if ($mach.build.sys == $mach.sys.windows) {
+    $if ($mach.build.sys == $mach.sys.windows || capability.MACHOS) {
         val res_refused: res[Listener, io_error.Error] = listen_with(any_port, shared);
         if (sel res_refused.ok) {
             var unexpected: Listener = res_refused.ok;

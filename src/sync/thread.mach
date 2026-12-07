@@ -1128,6 +1128,8 @@ fun run_priority_probe(c: *Config, probe: *PriorityProbe) bool {
 }
 
 test thread__a_background_config_lowers_the_thread_before_it_runs {
+    # Priority changes are optional on hosts such as MachOS.
+    if (os.error_kind(os.thread_priority()) == io_error.UNSUPPORTED) { ret 77; }
     var c: Config;
     config_default(?c);
     c.priority = Priority.background{};
@@ -1142,6 +1144,7 @@ test thread__a_background_config_lowers_the_thread_before_it_runs {
 
 # linux starts a thread at its creator's nice, darwin and windows at their own default
 test thread__a_zeroed_or_default_config_leaves_the_priority_where_the_system_starts_it {
+    if (os.error_kind(os.thread_priority()) == io_error.UNSUPPORTED) { ret 77; }
     var zeroed: Config;
     var probe:  PriorityProbe;
     if (!run_priority_probe(?zeroed, ?probe)) { ret 1; }
@@ -1158,6 +1161,7 @@ test thread__a_zeroed_or_default_config_leaves_the_priority_where_the_system_sta
 }
 
 test thread__set_current_priority_lowers_the_calling_thread {
+    if (os.error_kind(os.thread_priority()) == io_error.UNSUPPORTED) { ret 77; }
     var c: Config;
     config_default(?c);
     var probe: PriorityProbe = PriorityProbe{lower: true};
