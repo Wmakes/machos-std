@@ -125,7 +125,20 @@ fwd impl.enable_vt_output;
 fwd impl.disable_vt_output;
 
 # the full-screen byte stream (per-os backend)
-fwd impl.size;
+$if ($mach.build.sys == $mach.sys.freestanding && $mach.build.platform == "machos") {
+    pub fun size() terr.Measured {
+        var rows: u64 = 0;
+        var cols: u64 = 0;
+        val r: i64 = impl.size(1, ?rows, ?cols);
+        if (r < 0) { ret terr.Measured.err{terr.TermError.native{os.error(r, io_error.OP_OPTION)}}; }
+        if (rows > 65535) { rows = 65535; }
+        if (cols > 65535) { cols = 65535; }
+        ret terr.Measured.ok{dims.Size{cols: cols::u16, rows: rows::u16}};
+    }
+}
+$or {
+    fwd impl.size;
+}
 fwd impl.write_output;
 
 # bytes poll_key_decoded read past the key it returned, delivered before any
