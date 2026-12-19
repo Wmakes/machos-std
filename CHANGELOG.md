@@ -7,6 +7,285 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [10.21.1] - 2026-12-18
+
+10.21.0 was tagged but never published: two `std.filesystem.transaction` tests failed in CD on darwin-aarch64 and windows-aarch64, from a miscompile in mach 8.18.0 and 8.19.0. 10.21.1 is that release and needs mach 8.19.1, which fixes it.
+
+### Fixed
+
+- std needs mach 8.19.1 or later. On aarch64, mach 8.18.0 and 8.19.0 could return a failed `res`, `opt` or `err` as a success, which made `commit_replacing_owned` accept a replacement it should refuse.
+
+## [10.21.0] - 2026-12-18
+
+std needs mach 8.19.0 or later, the first release whose calls under `#[extension("avx2")]` keep 256-bit values intact, which the new search kernels rely on.
+
+### Added
+
+- `std.types.view` searches a span of bytes with vector loads: `span_index_char`, `span_last_index_char`, `span_index_of`, `span_last_index_of` and `span_count_char` over a pointer and length, with `View` forms `view_last_index_char`, `view_index_of`, `view_last_index_of` and `view_count_char`. A substring search filters on the pattern's two rarest bytes. x86_64 takes 32-byte AVX2 kernels when the CPU has them, and a target with no vector unit scans a machine word at a time. Finding a rare literal in 200 MB takes about 10 ms on one core (#1344).
+
+### Changed
+
+- `str_index_of`, `str_index_of_from`, `str_last_index_of`, `str_index_char`, `str_last_index_char`, `view_index_char`, and through them `str_find` and `str_contains`, run on the span searches. None compares at every offset any more (#1344).
+- The API reference is regenerated with mach 8.19.0, which writes an aggregate constant's value as its type and `{...}`.
+
+## [10.20.1] - 2026-12-17
+
+10.20.0 was tagged but never published: its Windows tests failed in CD. 10.20.1 is that release, with the fix below.
+
+### Added
+
+- `std.types.path.posix_is_abs` and `windows_is_abs` judge a path by one host's rules on any target. `is_abs` picks the running target's (#1336).
+
+### Fixed
+
+- `std.process.env` judges each host's folder rules by that host's own absolute paths, not the running host's (#1336).
+
+## [10.20.0] - 2026-12-17
+
+### Added
+
+- `std.process.env.state_dir` and `runtime_dir` find the user's state and runtime folders, the same way `config_dir` and `cache_dir` do.
+  - State is `XDG_STATE_HOME` when set and absolute, then `~/.local/state` on Linux, `~/Library/Application Support` on macOS and the LocalAppData known folder on Windows.
+  - Runtime is `XDG_RUNTIME_DIR`, then the user's temp folder: `TMPDIR` on macOS, and `TMP` then `TEMP` on Windows. Linux has no fallback, so an unset `XDG_RUNTIME_DIR` is reported as unset.
+  - wasi reports `ENOTSUP` for both (#1336).
+- `std.types.path.to_file_uri` and `from_file_uri` convert a path to a `file:` URI and back by RFC 8089 and the host's rules: drive letters as `file:///C:/a`, UNC shares as `file://server/share`, `\\?\` device paths as the path they name, and percent-encoding. A failure is a typed `UriError` (#1334).
+
+### Fixed
+
+- On Windows, `path.resolve` follows Windows' own rules. A rooted `\x` goes to the root of the base's drive or share, and a drive-relative `C:x` resolves from the base when it's on drive C, otherwise from C's root. `is_abs` is false for `\x`, which depends on the current drive (#1333).
+- The generated reference is current again, without the design notes #1325 moved out of it.
+
+## [10.19.0] - 2026-12-17
+
+### Added
+
+- `std.process.env.home_dir`, `config_dir` and `cache_dir` find the user's folders. Each takes `XDG_CONFIG_HOME` or `XDG_CACHE_HOME` when it is set and absolute on every system, then the platform's own place: `~/.config` and `~/.cache` on Linux, `~/Library/Application Support` and `~/Library/Caches` on macOS, and the RoamingAppData, LocalAppData and Profile known folders on Windows. A failure names the variable that was unset or relative, or the platform's error (#1330).
+
+### Fixed
+
+- A macOS thread that ends no longer faults in the exit wipe, which read its thread-local key with the descriptor offset in the high half (#1329).
+- Taking a large block from a heap that retains many freed spans finds one by size in a balanced tree instead of walking every span, so a program that freed a lot no longer pays up to 22 ms for each later large allocation (#1327).
+
+## [10.18.2] - 2026-12-16
+
+### Changed
+
+- The heap's entry points share one local span allocation and release path, span transitions are kept apart from local block updates, and an allocated block comes back with its zero state known. The stack allocator keeps its cursor aligned and grows its commits geometrically. Custom, keyed and wide record maps reuse the full hashes they hold in place of hashing again (#1324).
+
+## [10.18.1] - 2026-12-15
+
+### Changed
+
+- Each amortised collection keeps its growth in a private `#[cold]` function, so the fast path of `push`, `insert`, `extend`, `ensure` and `reserve` holds only the capacity test. This covers Vector, SizedVector, Deque, the binary heap, Map, the binary encoder and the growing writer. LangArena HuffEncode takes 9% fewer instructions (#1321).
+
+## [10.18.0] - 2026-12-14
+
+mach 8.11.1 or newer is required, for `#[cold]`.
+
+### Added
+
+- `SpawnOptions.detached` starts a child with no controlling terminal, in a session and process group of its own on posix and with no console on windows. `terminate_group` ends it and everything it started (#1315).
+- `std.system.cpu` reports `fma` on x86-64, detected at run time, so code built for a baseline target can choose a fused multiply-add path (#1317).
+
+### Changed
+
+- The error and failure paths of std are marked `#[cold]`, so they are laid out after the hot code and never inlined into it. `exit` and `terminate` are not marked (mach#5391).
+
+## [10.17.0] - 2026-12-14
+
+### Added
+
+- `format.put_f64(dst, n) usize` and `format.put_f32(dst, n) usize` write a float's shortest round-trip text straight into storage and return its length, the shape `put_u64` and `put_i64` have. `format.FLOAT_MAX` (24) bytes hold any value. `write_f64` and `write_f32` write through them. LangArena Json::Generate through mach-json takes 16% fewer instructions (#1311).
+
+### Changed
+
+- `Map` probes groups of eight control bytes at once, keeps its load at 7/8, hashes `str` keys sixteen bytes a step, reduces tombstones and inlines lookup. LangArena Distance::NGram takes 22% fewer cycles, Compress::LZWEncode 8% and Etc::CacheSimulation 11%. The API is unchanged (#1300).
+- The heap serves a small allocate and free on a fast path with no lock, binding scan or list move. A pair costs 159 instructions, down from 295. `allocate[T]` is inlined and bounds its count with one comparison. LangArena Binarytrees::Obj takes 40% fewer instructions and Calculator::Ast 25% (#1303).
+- A block the heap grows every cycle moves into a span the last cycle retained before asking the system for memory, a resize that grows within its room stays in place, and a span retained within the last two epochs is not shed. Json::ParseDom page faults fall from 17.6K to 1.8K. `Heap` gains two fields, `since` and `horizon` (#1307).
+
+### Fixed
+
+- On windows, `process.events.waitable` is the source's queue, so a process event wakes a wait on an `os.IoQueue` (#1306).
+
+## [10.16.0] - 2026-12-14
+
+### Added
+
+- `std.filesystem.watch`: a watcher that holds any number of watches and reports, without polling, which of them to read again. A watch's subject is a directory's names (`ENTRIES`) or a file by its path (`FILE`), and the path is followed across a save that renames a new file over the old. A notice is a hint, coalesced and nameless: `CHANGED`, `GONE` when the watched directory is removed or moved, or `LOST` when the host dropped notices. Nothing is allocated. `waitable` and `attend` put a watcher on an `os.IoQueue` beside other waits. Not recursive. Backed by inotify on linux, kqueue vnode filters on darwin and `ReadDirectoryChangesW` on windows, behind `capability.HAS_WATCH`, with a new `watch` group in `std.system.os` (#1297).
+
+## [10.15.1] - 2026-12-14
+
+### Fixed
+
+- `scale.parse` and the float parsers built on it (`std.text.parse.parse_f64` and the binary32, binary16 and bfloat16 parsers) gave 0 for a decimal that misses the exact fast path and rounds up to a power of two, such as `18014398509481983` (2^54 - 1) and `1.2676506002282294e30`. The scaled path took the target binade from the value before rounding, which could sit one bit below the value's own lsb. The binade now comes from the rounded value. Reproduced on 10.14.2 and 10.15.0 (#1298).
+
+## [10.15.0] - 2026-12-14
+
+### Added
+
+- `std.collections.sized_vector`: `SizedVector[T, S]`, a vector whose length and capacity are of the unsigned type `S` the author chooses, from `u8` to `u512`, with the same API as `Vector`. Lengths, capacities and counts are `S`, and indices stay `usize`. Capacity never passes `S`'s maximum, and growth past it is refused with `A.Error.overflow`, leaving the vector unchanged. `SizedVector[i32, u32]` is 24 bytes where `Vector[i32]` is 32. In an array of vectors, such as a graph's adjacency lists, that halves LangArena Graph::BFS's DRAM fills. `Vector` is unchanged (#1282).
+- `std.collections.vector.storage`: the growth, reallocation, shrink and self-extend helpers `Vector` and `SizedVector` share (#1282).
+- `Writer` takes two optional callbacks, `fn_lend` and `fn_commit`, with `Window`, `writer.lend` and `writer.commit`. A writer that holds a buffer lends `format` its free space, so literal runs and fields copy straight in, with one lend and one commit per call. `Memory`, `Buffered` and `sprint`'s span lend. `print` formats straight into its buffered writer. A writer without them works as before. LangArena Etc::CacheSimulation's format and writer cost per call falls from 641 to 564 instructions (#1281).
+
+## [10.14.3] - 2026-12-13
+
+### Changed
+
+- `scale.parse` takes the exact binary64 step itself, so a caller that gathers its own digits gets #1279's fast path, and `parse_f64_len` feeds it. LangArena Json parsing takes 14.8% fewer instructions (#1288).
+- `scan_length`, behind `str_len` and the string joins, tests 64-byte blocks by or-ing their compare words, which mach 8.8.1 compiles to `pmovmskb` on x86, `umaxp` on aarch64 and `vredor` on riscv V. It then finds the zero by scalar reads (#1289).
+
+## [10.14.2] - 2026-12-13
+
+### Changed
+
+- `parse_f64_len` and `parse_f64_exact` try an exact binary64 fast path first. A short decimal costs about 210 instructions where it cost about 860, and LangArena's JSON parse tests run about 27% faster (#1279).
+- Shortest `f64` output splits a binary64 at its constant widths and writes its digits straight into the line, two at a time. It no longer goes through a digit array, and trailing zeros are stripped eight, four, two and one at a time. About 717 fewer instructions per float, and LangArena's Json::Generate runs 13% faster (#1280).
+- `format` stages literal runs as it scans and inlines the short put. A one-hole call costs about 640 instructions where it cost about 860 (#1281, in part).
+
+### Fixed
+
+- The heap keeps a freed large span for the next cycle. The large-span bound no longer counts retained class spans, a retained large span serves a smaller request by cutting it, and a growing block takes in the retained piece of its own grant that follows it before asking the source to grow. Retained spans of both kinds go back by one demand rule, oldest first, so mapping stays within the recent peak in use plus the budget. A buffer freed and rebuilt every iteration had been unmapped and faulted in again: LangArena's LZWDecode drops from 1.46 s to 0.71 s and 471k page faults to 1.4k, and BWTDecode from 0.77 s to 0.50 s, with peak memory unchanged (#1278).
+- `doc/std/allocator.md` and `doc/std/allocator/fixed.md` are regenerated. They had been stale since #1273.
+
+## [10.14.1] - 2026-12-13
+
+### Changed
+
+- The toolchain floor is mach `^8.7.1`. mach 8.7.0 miscompiled optimised linux-riscv64 and linux-riscv32 builds, failing 69 std tests on riscv64 and 75 on riscv32, and on linux-aarch64 it kept values in registers the kernel overwrites across thread system calls, failing four `std.sync.thread` tests. Every test passes on all three with 8.7.1. 10.14.0 was tagged against 8.7.0 and never published, so 10.14.1 is the first release of the 10.14 changes.
+- CI runs the test suite on linux-riscv64 under qemu-user, in debug and release, and fails on any failed test or on a profile that ran none. A release is gated on it (#1275).
+
+## [10.14.0] - 2026-12-13
+
+### Changed
+
+- std requires mach ^8.7.
+- `allocate_raw`, `allocate` and `zallocate` promise a fresh result with `#[result("fresh")]`, so the optimiser holds an allocation apart from every other pointer until it escapes. The `Allocator` interface now states the contract every backend keeps: a block it hands out is reachable from no pointer the caller already holds, a buffer the allocator was given included. `reallocate` promises nothing, since it may return its argument (#1272).
+- `str_join` keeps each argument's length from its first pass instead of measuring every argument twice (#1268).
+
+### Fixed
+
+- `std.simd` builds under `simd = "require"`. Operations that would scalarize on a target are gated on what the target packs, and riscv64 with V claims its packed roundings and IEEE min and max (#1261).
+- `BootCalculateCrc32` is public like the other UEFI boot services (#1243).
+- The allocator backends test fixture draws secret entropy, so windows builds bind `BCryptGenRandom` (#1241).
+
+## [10.13.0] - 2026-12-12
+
+### Added
+
+- `std.allocator.stack`: a reserved, growable stack allocator. `init` reserves address space once and commits as the top grows, so blocks never move. `init_fixed` runs on a caller's buffer, freestanding included. `mark` and `release` free everything allocated since a mark, `allocate[T]` is an inlinable bump, and a secret-holding block is wiped when a release passes it. It also serves as an `Allocator`, where a free rolls back only the top block. `libstd` forwards it as `allocator_stack` (#1240).
+- The OS pages group gains `reserve` and `commit`, and `grow`, on every host (#1240, #1262).
+- `write_float_f` with `write_f64_f`, `write_f32_f` and `write_f16_f` print a float with a fixed number of decimals, the `%.Nf` form, matching glibc byte for byte (#1248).
+- `std.math.ieee.scale`, the unrounded-scaling primitive behind float parsing and printing, adapted from Go's `uscale.go` with its BSD notice in `scale.LICENSE` (#1249, #1250).
+
+### Changed
+
+- Float parsing and shortest float output use unrounded scaling with one 11 KB table, for f16, bf16, f32 and f64, keeping the exact bignum path as the fallback. `parse_f64` is about 12x faster and `write_f64` about 7x, both within 2x of glibc. Parsing stays correctly rounded and shortest output round-trips. LangArena's CSV::Parse goes from 24.0 s to 2.2 s (#1249, #1250).
+- `std.allocator.heap` grows a block that owns its span in place where the host allows: `mremap` on linux, the next range on darwin, a 4x reservation committed as it grows on windows, and the pages after it on wasm. Other sources still copy. Peak memory drops 5 to 11% on copy-heavy LangArena tests (#1262).
+
+## [10.12.0] - 2026-12-12
+
+### Added
+
+- `std.allocator.heap.trim(h)` gives back the emptied spans the heap still retains, for a program that has stopped allocating (#1251).
+
+### Changed
+
+- `std.allocator.heap` keeps emptied small-block spans for reuse up to the program's recent demand, the high water of the last two epochs, instead of unmapping them past a fixed 4 MiB budget. A program that builds and frees a structure every cycle maps it once: LangArena's Binarytrees::Obj falls from 104k mmap and munmap calls to 2.1k with peak memory unchanged (#1251).
+- `str_len` scans aligned 16-byte vector blocks on x86_64 and aarch64, never reading into a page past the terminator, and `str_join` measures its first eight arguments once instead of twice (#1252).
+- `sort` orders integers and floats in their natural order with a branchless block partition (BlockQuicksort), about twice as fast on random input and about a third slower on input that is almost sorted. `sort_by` and other element types are unchanged (#1253).
+
+## [10.11.0] - 2026-12-12
+
+### Added
+
+- `std.system.cpu.Features` on x86_64 reports `avx`, `avx2` and `avx512f`, each only when the processor has it and the OS saves its registers (OSXSAVE and the `xgetbv` state bits). darwin reads `hw.optional.avx512f`, since it enables AVX-512 state lazily (#1254).
+
+## [10.10.0] - 2026-12-12
+
+### Added
+
+- `std.sync.thread.arm_exit(f, arg)` runs a routine once as the calling thread ends, on every host. A thread std started runs it itself after its `at_exit` routines, the main thread needs none, and any other thread asks the OS layer. `std.sync.thread.capture_main` and `locals_ready` record and report that the runtime's thread setup ran (#1233).
+- The OS contract gains `thread_exit_arm` and its `ExitRoutine` type. darwin uses a pthread key destructor, windows a fiber-local callback, linux with no loader returns `ENOTSUP`, and loader-hosted linux asks a fourth backend symbol, `std_thread_backend_arm`. It is optional: its weak default returns `ENOTSUP`, so an existing backend keeps working unchanged and its foreign threads take the heap's lock (#1233).
+
+### Changed
+
+- `std.allocator.heap` gives each thread class spans of its own. An allocate or free on a span the thread holds takes no lock and no atomic read-modify-write, and a free into another thread's span is a lock-free push onto that span's remote list. A thread's spans go back as it ends through `arm_exit`. binary_trees falls from 444M to 246M instructions per call on linux-x86_64. The `Heap` record's internal fields changed with it, and its statistics are read through `live_bytes`, `live_blocks`, `allocated_blocks` and the other accessors as before. `thread.at_exit`, `any_started` and `runs_at_exit` are kept, though the heap no longer uses them (#1233).
+- `std.format` renders an integer up to 64 bits by a constant radix without widening to u128, pads in the digit buffer, and stages a format's output so a line is one write to its writer. A write failure still reports the exact persisted prefix. mach-bench's text_format falls from 104.5M to 64.8M instructions per call (#1234).
+- `str_equals` and `str_compare` compare a word at a time, never reading past a page that holds the string's bytes. Results are unchanged (#1235).
+- `Map` and `Set` with `str` keys keep each slot's full hash, so a lookup compares hashes before keys and growth does not rehash. This costs 8 bytes a slot for pointer keys only (#1235).
+- **`hash_str` values changed.** It now hashes a string in one pass a word at a time. As a result, **the iteration order of every `Map[str]` and `Set[str]` changes** when a consumer moves its std pin to this release. Output that depends on that order, goldens included, will move. The hash is documented as unstable across std versions, so this is not a breaking change, but code that relies on the order should sort its keys (#1235).
+
+## [10.9.1] - 2026-12-11
+
+### Fixed
+
+- `io.runtime.init` no longer releases a deadline index it never made, which crashed on whatever the caller's memory held, and a refused init releases only the tables it made (#1228).
+
+## [10.9.0] - 2026-12-11
+
+### Changed
+
+- The compiler range is `^8` (mach#5311).
+
+## [10.8.3] - 2026-12-11
+
+### Changed
+
+- The compiler range admits mach 8: `mach = ">=7.17.0, <9"`.
+- `std.sync.atomic` declares its operations as mirl intrinsics (`atomic.load`, `atomic.store`, `atomic.add`, `atomic.xchg`, `atomic.cmpxchg` and `fence`, at `seq_cst`) in place of per-architecture inline assembly. The public API is unchanged, and `cas` and `cas_word` still write the found value back through `expected` (#1224).
+
+### Fixed
+
+- The `std.crypto.ct` module header states where a secret multiply builds: anywhere but a `hard` function on a target that does not guarantee its timing (#1223).
+
+## [10.8.2] - 2026-12-10
+
+### Fixed
+
+- On windows, an absolute path given to an at-function with a real directory handle was refused, or walked as a name under the directory. Every absolute form (drive-rooted, root-relative `\x`, UNC, `\\?\` and `\\.\`) now ignores the directory, as POSIX `openat` does on linux, darwin and wasi. OS-CONTRACT.md states the rule for every host (#1218).
+
+## [10.8.1] - 2026-12-10
+
+### Fixed
+
+- The `executable_path` test read its path back after probing with too small a buffer, which on windows overwrote the path, so the test failed there. It now reads the path again after the probes. OS-CONTRACT.md states that a call refused with `ERANGE` leaves the buffer's contents within its size unspecified and writes nothing past it. No library code changed (#1216).
+
+## [10.8.0] - 2026-12-10
+
+### Added
+
+- `std.process.env.executable_path` gives the running executable's absolute path as an owned UTF-8 string, read whole at any length. linux reads `/proc/self/exe` with no libc, darwin resolves `_NSGetExecutablePath` through `realpath`, windows uses `GetModuleFileNameW`, and wasi refuses with `ENOTSUP`. The OS contract gains `executable_path` and `executable_path_native` (#1194).
+
+### Changed
+
+- Every function C, the OS or firmware calls is marked `#[convention("platform")]`: thread entries, signal and console handlers, the ntdll and ws2_32 procedures, the GetAddrInfoExW completion and the UEFI service tables. OS-CONTRACT.md names the convention of every replaceable seam, so a replacement must state the same one. std now requires mach `^7.17`, the first release that accepts the attribute. Under 7.x it changes no code, and it keeps std correct under 8.0, which calls unmarked function types by mach's convention (#1213).
+
+## [10.7.0] - 2026-12-10
+
+### Added
+
+- `std.chrono.duration.format_duration_figures` renders a `Duration` to three significant figures in the unit `format_duration` picks (`812ns`, `4.21us`, `75.3ms`, `1.24s`, `1.50m`), into a caller's buffer. Figures past the third truncate rather than round. Nanoseconds carry no fraction, from 1000 minutes up the text is whole minutes, and a 16-byte buffer holds every i64 duration (#1204).
+- A format hole takes `>` as explicit right alignment, the default, so `{:>8}` renders like `{:8}` (#1208).
+
+### Changed
+
+- A format hole that does not parse, or a lone `}`, is written out as its own text and formatting goes on past it, where the line used to stop at it. The malformed hole consumes its argument, so later holes still get theirs, and the call still returns `FormatError.syntax` at the first malformed offset. `printlnf` and `eprintlnf` end the line unless the sink failed (#1208).
+
+### Fixed
+
+- `format_duration` renders a duration under a microsecond as `<1us`, where it read `<1ms` (#1203).
+
+## [10.6.0] - 2026-12-08
+
+### Added
+
+- `std.terminal` has the primitives a full-screen program needs, on one contract across linux, darwin and windows: `stdin_is_terminal` and `stdout_is_terminal`, `size` (the cell grid of the terminal stdout writes to), `wait_input` (a wait for input with a millisecond timeout) and `wait_input_with` (which also ends on an `os.Waitable`, and on a windows console resize), `read_input` (the waiting input as utf-8 with VT escape sequences, without blocking), `write_output` (every byte to stdout, through `WriteConsoleW` on a windows console), `enable_raw_full` (raw mode in which signal, flow-control and literal-next keys arrive as bytes) and `enable_vt_output` and `disable_vt_output` (escape-sequence processing and the utf-8 code page on a windows console, a no-op on unix). `std.terminal.wide` holds the utf-16 conversions (#1198).
+- `std.process.events` delivers a terminal resize once a caller asks with `watch_resize`, and `waitable` names what a wait can watch beside its own objects to end on a pending event, as `os.Waitable` (#1198).
+
+### Fixed
+
+- `is_terminal` on windows asks the console about the handle behind a descriptor, through the new `os.native_handle`, in place of std's descriptor index, which read every descriptor as not a terminal (#1198).
+
 ## [10.5.0] - 2026-12-01
 
 ### Added

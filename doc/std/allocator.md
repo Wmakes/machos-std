@@ -14,7 +14,7 @@ Source: [`src/allocator.mach`](../../src/allocator.mach)
 | [`Error`](#error) | `tag` | why an allocation request or a release did not complete |
 | [`Allocator`](#allocator) | `rec` | backend-agnostic allocator interface |
 
-| On `Allocator` | |
+| Functions | |
 | :--- | :--- |
 | [`reclaims`](#reclaims) | whether memory given back to a is available to a later allocation from it |
 | [`allocate_raw`](#allocate_raw) | allocate raw bytes using this allocator |
@@ -27,7 +27,9 @@ Source: [`src/allocator.mach`](../../src/allocator.mach)
 
 ---
 
-## Error
+## Types
+
+### Error
 
 ```mach
 pub tag Error: u8 {
@@ -50,7 +52,7 @@ reads as a refused request.
 | `invalid` |  | a nil allocator, an alignment that is zero or not a power of two, or another call that violates the interface contract |
 | `release` | `i64` | the backend reported a negative native code while releasing storage |
 
-## Allocator
+### Allocator
 
 ```mach
 pub rec Allocator {
@@ -78,7 +80,9 @@ when the peak returns
 | `fn_allocate` | `fun(ptr, usize, usize) opt[ptr]` | allocate (ctx, size, align) -> some(ptr), or none when refused. |
 | `fn_reallocate` | `fun(ptr, ptr, usize, usize, usize) opt[ptr]` | reallocate (ctx, p, old_size, new_size, align) -> some(ptr), or none when refused. new_size is never 0, since reallocate_raw frees that case through fn_deallocate. |
 | `fn_deallocate` | `fun(ptr, ptr, usize, usize) i64` | deallocate (ctx, p, size, align) -> i64 (0 on success, negative backend native code on failure). |
-| `retains` | `bool` | memory given back is never reused, zero for an allocator that reclaims |
+| `retains` | `bool` | memory given back is never reused, zero for an allocator that reclaims  fn_allocate gives storage no other pointer reaches until it is given back: not a live allocation, not the allocator's own state, and not a buffer the allocator was handed while it draws from it. allocate_raw, allocate and zallocate promise their result fresh (`#[result("fresh")]`) on that word, and the compiler trusts it unchecked, so a backend that breaks it is wrong |
+
+## Functions
 
 ### reclaims
 
@@ -96,6 +100,8 @@ whether memory given back to a is available to a later allocation from it
 ### allocate_raw
 
 ```mach
+#[inline("always")]
+#[result("fresh")]
 pub fun allocate_raw(a: *Allocator, size: usize, align: usize) res[ptr, Error]
 ```
 
@@ -128,6 +134,7 @@ reallocate an allocation in-place if possible, otherwise may return a new pointe
 ### deallocate_raw
 
 ```mach
+#[inline("always")]
 pub fun deallocate_raw(a: *Allocator, p: ptr, size: usize, align: usize) err[Error]
 ```
 
@@ -147,6 +154,8 @@ carried as `release`, so a refused release keeps its native cause.
 ### allocate
 
 ```mach
+#[inline("always")]
+#[result("fresh")]
 pub fun allocate[T](a: *Allocator, count: usize) res[*T, Error]
 ```
 
@@ -161,6 +170,7 @@ allocate count elements of type T
 ### zallocate
 
 ```mach
+#[result("fresh")]
 pub fun zallocate[T](a: *Allocator, count: usize) res[*T, Error]
 ```
 

@@ -1,7 +1,7 @@
 [project]
 id = "cpuprobe"
 version = "0.0.0"
-mach = "^7"
+mach = ">=7.17.0, <9"
 src = "src"
 work = "out/{target.name}/{profile.name}"
 
@@ -16,6 +16,13 @@ arch = "x86_64"
 sys = "linux"
 abi = "sysv64"
 ext = ["aes", "pclmul"]
+
+# selects fma, which brings avx, so features() reports fma whatever the processor says
+[target.linux-x86_64-fma]
+arch = "x86_64"
+sys = "linux"
+abi = "sysv64"
+ext = ["fma"]
 
 [target.linux-aarch64]
 arch = "aarch64"

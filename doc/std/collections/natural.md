@@ -29,7 +29,7 @@ type `str` is a pointer field and falls to `derive.check`'s refusal, which is
 the same rule `derive.eq` and `derive.hash` apply.
 
 THE HASH. a scalar is finalized with the murmur3 `fmix64` mixer; a string is
-folded eight bytes at a time and finalized the same way; a record folds each
+folded sixteen bytes at a time by wyhash's wide multiply; a record folds each
 scalar field as one word in declaration order, so a nested record contributes
 exactly what a flattened one would. two values that are `eq` hash alike. the
 hash is not stable across std versions and is not a cryptographic one.
@@ -49,7 +49,7 @@ Uses types from [`std.crypto.hash.siphash`](../crypto/hash/siphash.md).
 | [`eq`](#eq) | the natural equality of `T` |
 | [`hash`](#hash) | the natural hash of `T` |
 | [`hash_keyed`](#hash_keyed) | the natural hash of `T` under a SipHash key |
-| [`hash_str`](#hash_str) | hash a NUL-terminated string eight bytes at a time |
+| [`hash_str`](#hash_str) | hash a NUL-terminated string sixteen bytes at a time, in one pass |
 
 ---
 
@@ -125,12 +125,14 @@ equal for values that are `eq` under one key, and unpredictable without it.
 pub fun hash_str(s: str) u64
 ```
 
-hash a NUL-terminated string eight bytes at a time
+hash a NUL-terminated string sixteen bytes at a time, in one pass
 
-the length is measured first so the fold never reads past the terminator,
-and the tail is folded as a partial word. the length itself seeds the fold,
-so `"a"` and `"a\0..."` are distinct from a padded word. a nil string hashes
-as the empty one, matching `str_equals`.
+wyhash's shape: each sixteen bytes from the string's start are two
+little-endian words folded into the state by one wide multiply, the bytes
+after the last whole sixteen are two words zero above the terminator, and the
+length folds into the final multiply, so `"a"` and a padded word are distinct.
+the string is measured as it is read, a word at a time by `word_at`. a nil
+string hashes as the empty one, matching `str_equals`.
 
 | Parameter | |
 | :--- | :--- |

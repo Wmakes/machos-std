@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# std.system.cpu's aes, carry-less multiply and sha fields against the host.
+# std.system.cpu's aes, carry-less multiply, sha and, on x86_64, avx and fma fields against the host.
 # mach-crypto's sha256 picks its backend from the sha field (a unit test there pins
 # that), so this is also the check that the backend choice matches the processor.
 #
@@ -10,7 +10,9 @@
 #
 # on a linux host with qemu-user on the path, the x86_64 probe also runs under
 # `qemu-x86_64 -cpu max` (both present) and `-cpu qemu64` (both absent, read
-# false with no error), and the arm64 probe under `qemu-aarch64 -cpu max`. no
+# false with no error, avx, avx2 and fma too, and `-cpu max,-xsave` reads avx,
+# avx2 and fma false because no OS saves ymm state there), and the arm64 probe
+# under `qemu-aarch64 -cpu max`. no
 # qemu aarch64 model lacks AES, so the arm64 false case is not exercised. a
 # build for linux-x86_64-aes, which selects aes and pclmul, reports both under
 # qemu64 while the probe reads them absent, which is the build-time half of
@@ -30,7 +32,7 @@ rm -rf dep out
 "$mach" dep pull . --quiet
 
 case "$target" in
-    *x86_64) names=(aes pclmul sha) ;;
+    *x86_64) names=(aes pclmul sha avx avx2 avx512f fma) ;;
     *) names=(aes pmull sha2) ;;
 esac
 
@@ -43,9 +45,14 @@ build() {
     echo "$bin"
 }
 
-# the probe's answer without its sha field, for the qemu models whose sha support is not pinned here
+# the probe's answer without its sha, avx and fma fields, which the crypto checks do not pin
 crypto() {
-    sed -E 's/ sha2?=[01]//g' <<<"$(probe "$@")"
+    sed -E 's/ sha2?=[01]//g; s/ avx[0-9a-z]*=[01]//g; s/ fma=[01]//g' <<<"$(probe "$@")"
+}
+
+# the probe's avx and fma fields alone
+vectors() {
+    sed -E 's/(^|\|)[^|]*(avx=)/\1\2/g' <<<"$(probe "$@")"
 }
 
 # runs the probe and prints "<features line>|<probed line>"
@@ -70,7 +77,11 @@ os_view() {
         linux-x86_64)
             grep -qw aes /proc/cpuinfo && flags+=(1) || flags+=(0)
             grep -qw pclmulqdq /proc/cpuinfo && flags+=(1) || flags+=(0)
-            grep -qw sha_ni /proc/cpuinfo && flags+=(1) || flags+=(0) ;;
+            grep -qw sha_ni /proc/cpuinfo && flags+=(1) || flags+=(0)
+            grep -qw avx /proc/cpuinfo && flags+=(1) || flags+=(0)
+            grep -qw avx2 /proc/cpuinfo && flags+=(1) || flags+=(0)
+            grep -qw avx512f /proc/cpuinfo && flags+=(1) || flags+=(0)
+            grep -qw fma /proc/cpuinfo && flags+=(1) || flags+=(0) ;;
         linux-aarch64)
             grep -qw aes /proc/cpuinfo && flags+=(1) || flags+=(0)
             grep -qw pmull /proc/cpuinfo && flags+=(1) || flags+=(0)
@@ -82,10 +93,17 @@ os_view() {
         darwin-x86_64)
             sysctl -n machdep.cpu.features | grep -qw AES && flags+=(1) || flags+=(0)
             sysctl -n machdep.cpu.features | grep -qw PCLMULQDQ && flags+=(1) || flags+=(0)
-            { sysctl -n machdep.cpu.leaf7_features 2>/dev/null || true; } | grep -qw SHA && flags+=(1) || flags+=(0) ;;
+            { sysctl -n machdep.cpu.leaf7_features 2>/dev/null || true; } | grep -qw SHA && flags+=(1) || flags+=(0)
+            [ "$(sysctl -n hw.optional.avx1_0 2>/dev/null || echo 0)" = 1 ] && flags+=(1) || flags+=(0)
+            [ "$(sysctl -n hw.optional.avx2_0 2>/dev/null || echo 0)" = 1 ] && flags+=(1) || flags+=(0)
+            [ "$(sysctl -n hw.optional.avx512f 2>/dev/null || echo 0)" = 1 ] && flags+=(1) || flags+=(0)
+            sysctl -n machdep.cpu.features | grep -qw FMA && flags+=(1) || flags+=(0) ;;
         *) return 0 ;;
     esac
-    line="${names[0]}=${flags[0]} ${names[1]}=${flags[1]} ${names[2]}=${flags[2]}"
+    local i
+    for i in "${!names[@]}"; do
+        line+="${line:+ }${names[$i]}=${flags[$i]}"
+    done
     echo "$line"
 }
 
@@ -111,6 +129,23 @@ if [ "$target" = linux-x86_64 ] && command -v qemu-x86_64 >/dev/null; then
     [ "$(crypto qemu-x86_64 -cpu qemu64 "$bin")" = "aes=0 pclmul=0|aes=0 pclmul=0" ] \
         || fail "qemu-x86_64 -cpu qemu64 does not read aes and pclmul absent"
     echo "OK: qemu-x86_64 -cpu qemu64 reads aes=0 pclmul=0 without error"
+    [ "$(vectors qemu-x86_64 -cpu qemu64 "$bin")" = "avx=0 avx2=0 avx512f=0 fma=0|avx=0 avx2=0 avx512f=0 fma=0" ] \
+        || fail "qemu-x86_64 -cpu qemu64 does not read avx, avx2, avx512f and fma absent"
+    echo "OK: qemu-x86_64 -cpu qemu64 reads avx=0 avx2=0 avx512f=0 fma=0"
+    [ "$(vectors qemu-x86_64 -cpu max "$bin")" = "avx=1 avx2=1 avx512f=0 fma=1|avx=1 avx2=1 avx512f=0 fma=1" ] \
+        || fail "qemu-x86_64 -cpu max does not report avx, avx2 and fma"
+    echo "OK: qemu-x86_64 -cpu max reports avx=1 avx2=1 fma=1"
+    [ "$(vectors qemu-x86_64 -cpu max,-xsave "$bin")" = "avx=0 avx2=0 avx512f=0 fma=0|avx=0 avx2=0 avx512f=0 fma=0" ] \
+        || fail "qemu-x86_64 -cpu max,-xsave reports avx or fma without osxsave"
+    echo "OK: qemu-x86_64 -cpu max,-xsave reads avx=0 avx2=0 fma=0, the processor has them but no OS saves ymm"
+    [ "$(vectors qemu-x86_64 -cpu max,-fma "$bin")" = "avx=1 avx2=1 avx512f=0 fma=0|avx=1 avx2=1 avx512f=0 fma=0" ] \
+        || fail "qemu-x86_64 -cpu max,-fma reports fma"
+    echo "OK: qemu-x86_64 -cpu max,-fma reads fma=0 beside avx=1, so fma is its own bit"
+
+    fused="$(build linux-x86_64-fma)"
+    [ "$(vectors qemu-x86_64 -cpu max,-fma "$fused")" = "avx=1 avx2=1 avx512f=0 fma=1|avx=1 avx2=1 avx512f=0 fma=0" ] \
+        || fail "a build selecting fma does not report it under max,-fma"
+    echo "OK: a build selecting fma reports it under max,-fma, where the probe reads it absent"
 
     selected="$(build linux-x86_64-aes)"
     [ "$(crypto qemu-x86_64 -cpu qemu64 "$selected")" = "aes=1 pclmul=1|aes=0 pclmul=0" ] \

@@ -29,7 +29,11 @@ use std.types.bool.false;
 
 fwd isa.Features;
 
-$if (capability.HAS_CPU_FEATURES) {
+# only the isas whose feature bits user mode cannot read ask the OS, so x86_64
+# and wasm32 reach no OS module through this one, and std.types.view can ask
+# for avx2 beneath std.types.string
+$if (capability.HAS_CPU_FEATURES && ($mach.build.arch == $mach.arch.aarch64
+    || $mach.build.arch == $mach.arch.riscv64 || $mach.build.arch == $mach.arch.riscv32)) {
     use std.system.os;
 }
 
@@ -41,17 +45,22 @@ val COMPUTED: i64 = 1 << 62;
 $if ($mach.build.arch == $mach.arch.x86_64) {
     fun pack(f: Features) i64 {
         var bits: i64 = COMPUTED;
-        if (f.sha)    { bits = bits | 1; }
-        if (f.ssse3)  { bits = bits | 2; }
-        if (f.sse41)  { bits = bits | 4; }
-        if (f.aes)    { bits = bits | 8; }
-        if (f.pclmul) { bits = bits | 16; }
+        if (f.sha)     { bits = bits | 1; }
+        if (f.ssse3)   { bits = bits | 2; }
+        if (f.sse41)   { bits = bits | 4; }
+        if (f.aes)     { bits = bits | 8; }
+        if (f.pclmul)  { bits = bits | 16; }
+        if (f.avx)     { bits = bits | 32; }
+        if (f.avx2)    { bits = bits | 64; }
+        if (f.avx512f) { bits = bits | 128; }
+        if (f.fma)     { bits = bits | 256; }
         ret bits;
     }
 
     fun unpack(bits: i64) Features {
         ret Features{sha: (bits & 1) != 0, ssse3: (bits & 2) != 0, sse41: (bits & 4) != 0,
-            aes: (bits & 8) != 0, pclmul: (bits & 16) != 0};
+            aes:  (bits & 8) != 0, pclmul: (bits & 16) != 0, avx: (bits & 32) != 0,
+            avx2: (bits & 64) != 0, avx512f: (bits & 128) != 0, fma: (bits & 256) != 0};
     }
 
     fun detect() Features {

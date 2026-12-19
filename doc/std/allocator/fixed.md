@@ -19,7 +19,7 @@ Uses types from [`std.allocator`](../allocator.md).
 | :--- | :--- | :--- |
 | [`FixedState`](#fixedstate) | `rec` | fixed-buffer bump allocator state |
 
-| On `FixedState` | |
+| Functions | |
 | :--- | :--- |
 | [`make`](#make) | initialize a fixed-buffer Allocator over a caller-provided buffer |
 | [`reset`](#reset) | reclaim every allocation at once by rewinding to the start of the buffer |
@@ -27,7 +27,9 @@ Uses types from [`std.allocator`](../allocator.md).
 
 ---
 
-## FixedState
+## Types
+
+### FixedState
 
 ```mach
 pub rec FixedState {
@@ -45,6 +47,8 @@ fixed-buffer bump allocator state
 | `capacity` | `usize` | capacity of buffer in bytes |
 | `offset` | `usize` | bytes consumed so far (including alignment padding) |
 
+## Functions
+
 ### make
 
 ```mach
@@ -55,6 +59,9 @@ initialize a fixed-buffer Allocator over a caller-provided buffer
 
 the buffer and state must outlive the Allocator. allocations are drawn from
 buf until it is exhausted, after which allocation fails rather than growing.
+the buffer is the allocator's while it draws from it: nothing reaches its
+bytes but the allocations, until reset or the owner discards it, since every
+allocation is promised fresh (std.allocator.Allocator)
 
 | Parameter | |
 | :--- | :--- |

@@ -419,6 +419,35 @@ pub fun allocate(size: usize) ptr {
     ret res::usize::ptr;
 }
 
+# Keep the reservation inaccessible until its pages are committed.
+pub fun reserve(size: usize) ptr {
+    if (size == 0) { ret nil; }
+    val res: i64 = syscall5(SYS_MMAP, 0, size, (MAP_PRIVATE | MAP_ANONYMOUS) << 8, 0, 0);
+    if (res < 0) { ret nil; }
+    ret res::usize::ptr;
+}
+
+pub fun commit(p: ptr, size: usize) i64 {
+    ret protect(p, size, 3);
+}
+
+# MachOS has no in-place mapping growth syscall; the allocator copies instead.
+pub fun grow(p: ptr, size: usize, new_size: usize, align: usize) ptr {
+    ret nil;
+}
+
+pub fun executable_path(buf: *u8, size: usize) i64 {
+    ret ENOTSUP;
+}
+
+pub fun executable_path_native(buf: *u8, size: usize) i64 {
+    ret ENOTSUP;
+}
+
+pub fun thread_exit_arm(f: os_shared.ExitRoutine, arg: ptr) i64 {
+    ret ENOTSUP;
+}
+
 pub fun deallocate(p: ptr, size: usize) i64 {
     if (p == nil || size == 0) { ret 0; }
     ret syscall2(SYS_MUNMAP, p::usize, size);

@@ -15,20 +15,24 @@ numeric value, a bool prints 1 or 0. reach for the `{:c}` spec
 to render an integer's low byte as a character.
 
 a hole may carry a spec after `:`, a leading `<` to left-align (pad on the
-right), `x`/`X` for lower/upper hex, `b` for binary, `c` for a low-byte char, a
+right) or `>` to right-align, `x`/`X` for lower/upper hex, `b` for binary, `c` for a low-byte char, a
 decimal minimum width, and a leading `0` to zero-pad rather than space-pad (e.g.
 `{:x}`, `{:b}`, `{:c}`, `{:5}`, `{:<5}`, `{:08x}`). hex and binary render a
 signed integer's two's-complement pattern, at 64 bits for widths up to 64 and
 at its own width for i128, i256 and i512. width pads on the left (right-align)
-by default. `{{` and `}}`
-emit literal braces. a hole/argument count mismatch is an error in either
-direction, and an argument of a type with no rendering is a compile error.
+by default, so `{:>5}` and `{:5}` render alike. `{{` and `}}`
+emit literal braces. a hole that does not parse, or a lone `}`, is written out
+as its own text and the format goes on past it, a malformed hole taking its
+argument with it, and the call reports the first one as a syntax error. a
+hole/argument count mismatch is an error in either direction, and an argument
+of a type with no rendering is a compile error.
 
-every float width writes three ways, each one algorithm over the
+every float width writes four ways, each one algorithm over the
 std.math.ieee rows: shortest round-trip decimal (write_f64, write_f32,
-write_f16), canonical C99 hex (write_*_hex) and C's `%.Ng` to a fixed number of
-significant digits (write_*_g), with write_float, write_float_hex and
-write_float_g taking any row's bit pattern.
+write_f16), canonical C99 hex (write_*_hex), C's `%.Ng` to a fixed number of
+significant digits (write_*_g) and C's `%.Nf` to a fixed number of digits after
+the point (write_*_f), with write_float, write_float_hex, write_float_g and
+write_float_f taking any row's bit pattern.
 
 the write_* primitives report the writer's own outcome, a WriteError whose
 payload is the prefix this call persisted before the failure. vformat, format
@@ -50,12 +54,6 @@ Uses types from [`std.allocator`](allocator.md), [`std.io.writer`](io/writer.md)
 | [`F32WriteGWork`](#f32writegwork) | `def` |  |
 | [`F64WriteGWork`](#f64writegwork) | `def` |  |
 
-| On `FormatError` | |
-| :--- | :--- |
-| [`vformat`](#vformat) | format a comptime-variadic pack into a writer |
-| [`format`](#format) | format a comptime-variadic pack into a writer |
-| [`sprint`](#sprint) | format a comptime-variadic pack into a freshly allocated string |
-
 | Functions | |
 | :--- | :--- |
 | [`write_bytes`](#write_bytes) | write raw bytes to a writer |
@@ -73,6 +71,8 @@ Uses types from [`std.allocator`](allocator.md), [`std.io.writer`](io/writer.md)
 | [`write_float`](#write_float) | write a float of any ieee.Format row in shortest round-trippable decimal |
 | [`write_f64`](#write_f64) | write a 64-bit float in shortest round-trippable decimal |
 | [`write_f32`](#write_f32) | write a 32-bit float in shortest round-trippable decimal |
+| [`put_f64`](#put_f64) | write a 64-bit float in shortest round-trippable decimal into storage |
+| [`put_f32`](#put_f32) | write a 32-bit float in shortest round-trippable decimal into storage |
 | [`write_f16`](#write_f16) | write a 16-bit float in shortest round-trippable decimal |
 | [`write_float_hex`](#write_float_hex) | write a float of any ieee.Format row as a canonical C99 hex float |
 | [`write_f64_hex`](#write_f64_hex) | write a 64-bit float as a canonical C99 hex float, as write_float_hex |
@@ -82,15 +82,27 @@ Uses types from [`std.allocator`](allocator.md), [`std.io.writer`](io/writer.md)
 | [`write_f64_g`](#write_f64_g) | write a 64-bit float to `precision` significant digits, as write_float_g |
 | [`write_f32_g`](#write_f32_g) | write a 32-bit float to `precision` significant digits, as write_float_g |
 | [`write_f16_g`](#write_f16_g) | write a 16-bit float to `precision` significant digits, as write_float_g |
+| [`write_float_f`](#write_float_f) | write a float of any ieee.Format row as C's `%.Nf`, rounded half to even at `places` decimals |
+| [`write_f64_f`](#write_f64_f) | write a 64-bit float to `places` digits after the point, as write_float_f |
+| [`write_f32_f`](#write_f32_f) | write a 32-bit float to `places` digits after the point, as write_float_f |
+| [`write_f16_f`](#write_f16_f) | write a 16-bit float to `places` digits after the point, as write_float_f |
 | [`write_value`](#write_value) | write values in their default rendering, the `{}` of vformat without a format string |
-
-| Constants | |
-| :--- | :--- |
-| [`DECIMAL_MAX`](#constants) | the most bytes put_u64 or put_i64 writes |
+| [`vformat`](#vformat) | format a comptime-variadic pack into a writer |
+| [`format`](#format) | format a comptime-variadic pack into a writer |
+| [`sprint`](#sprint) | format a comptime-variadic pack into a freshly allocated string |
 
 ---
 
-## FormatError
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `DECIMAL_MAX` | `usize` | `20` | the most bytes put_u64 or put_i64 writes |
+| `FLOAT_MAX` | `usize` | `24` | the most bytes put_f64 or put_f32 writes, as in `-2.2250738585072014e-308` |
+
+## Types
+
+### FormatError
 
 ```mach
 pub tag FormatError: u8 {
@@ -106,78 +118,13 @@ every way a format can fail beyond the writer's own outcome
 
 | Case | Payload | |
 | :--- | :--- | :--- |
-| `syntax` | `usize` | the format string is malformed; payload is the byte offset of the offending brace or spec |
+| `syntax` | `usize` | the format string is malformed; payload is the byte offset of the first offending brace or spec. the malformed text was written literally and formatting went on past it |
 | `few_holes` | `usize` | more arguments than holes; payload is the offset where the scan ended with an argument still unrendered |
 | `many_holes` | `usize` | more holes than arguments; payload is the offset of the hole no argument fills |
 | `write` | `WriteError` | the sink failed; payload carries the persisted prefix and cause |
 | `alloc` | `std.allocator.Error` | sprint's result buffer was refused; nothing was written |
 
-### vformat
-
-```mach
-pub fun vformat(w: *std.io.writer.Writer, fmt: str, va: ...) res[usize, FormatError]
-```
-
-format a comptime-variadic pack into a writer
-
-holes are type-directed `{}` matched to args in order: signed/unsigned int ->
-decimal, str -> text, ptr -> 0xHEX, f64/f32/f16 -> shortest round-trip decimal
-at its own width. specs:
-`{:x}`/`{:X}` hex, `{:b}` binary, `{:c}` low-byte char, `{:N}`/`{:0N}` minimum
-width (right-align), `{:<N}` left-align. `{{` and `}}` are literal-brace
-escapes. each argument is erased to an Arg where the pack is unrolled, so an
-argument of a type with no rendering is a compile error, and the format scan
-runs in one function shared by every pack shape.
-
-| Parameter | |
-| :--- | :--- |
-| `w` | target writer |
-| `fmt` | format string |
-| `va` | comptime variadic argument pack |
-| **returns** | total bytes written, or the failure; a write failure carries the bytes persisted before it |
-
-### format
-
-```mach
-pub fun format(w: *std.io.writer.Writer, fmt: str, va: ...) res[usize, FormatError]
-```
-
-format a comptime-variadic pack into a writer
-
-thin wrapper that forwards the whole pack to vformat.
-
-| Parameter | |
-| :--- | :--- |
-| `w` | target writer |
-| `fmt` | format string |
-| `va` | comptime variadic argument pack |
-| **returns** | total bytes written, or the failure |
-
-### sprint
-
-```mach
-pub fun sprint(a: *std.allocator.Allocator, fmt: str, va: ...) res[str, FormatError]
-```
-
-format a comptime-variadic pack into a freshly allocated string
-
-the allocating counterpart to `format`/`vformat`: renders the same `{}` holes
-with identical type-directed dispatch and spec vocabulary, but returns a new
-str owned by `a` rather than writing to a Writer. the result is an exact-size,
-null-terminated allocation (str_len + 1 bytes), matching the std.types.string
-allocating constructors and released with text.string.str_free. formats
-twice: a measuring pass over vformat sizes the buffer, then a filling pass
-renders into it, so no growth or trimming is needed. a format error is
-reported before any allocation.
-
-| Parameter | |
-| :--- | :--- |
-| `a` | allocator for the result |
-| `fmt` | format string |
-| `va` | comptime variadic argument pack |
-| **returns** | the formatted string, or the format's failure, or alloc when the allocator refuses the buffer |
-
-## F16WriteWork
+### F16WriteWork
 
 ```mach
 pub def F16WriteWork:  [WRITE_BIGNUMS * ieee.F16_LIMBS]u32
@@ -187,19 +134,19 @@ write_float work storage for each row, a u32 array a caller declares and
 passes as ?work[0]: WRITE_BIGNUMS bignums of the row's limbs, the length
 write_float_work gives
 
-## F32WriteWork
+### F32WriteWork
 
 ```mach
 pub def F32WriteWork:  [WRITE_BIGNUMS * ieee.F32_LIMBS]u32
 ```
 
-## F64WriteWork
+### F64WriteWork
 
 ```mach
 pub def F64WriteWork:  [WRITE_BIGNUMS * ieee.F64_LIMBS]u32
 ```
 
-## F16WriteGWork
+### F16WriteGWork
 
 ```mach
 pub def F16WriteGWork:  [WRITE_BIGNUMS * ieee.F16_LIMBS + (2 * ieee.F16_SIG_DIGITS + LINE_SLACK + 3) / 4]u32
@@ -208,15 +155,15 @@ pub def F16WriteGWork:  [WRITE_BIGNUMS * ieee.F16_LIMBS + (2 * ieee.F16_SIG_DIGI
 write_float_g work storage for each row, a u32 array a caller declares and
 passes as ?work[0]: the row's WriteWork and the words of its digits and line
 (two of the row's significant digits and LINE_SLACK bytes), the length
-write_float_g_work gives. it also serves write_float
+write_float_g_work gives. it also serves write_float and write_float_f
 
-## F32WriteGWork
+### F32WriteGWork
 
 ```mach
 pub def F32WriteGWork:  [WRITE_BIGNUMS * ieee.F32_LIMBS + (2 * ieee.F32_SIG_DIGITS + LINE_SLACK + 3) / 4]u32
 ```
 
-## F64WriteGWork
+### F64WriteGWork
 
 ```mach
 pub def F64WriteGWork:  [WRITE_BIGNUMS * ieee.F64_LIMBS + (2 * ieee.F64_SIG_DIGITS + LINE_SLACK + 3) / 4]u32
@@ -447,6 +394,40 @@ shortest at f32's own precision: the f32 nearest 0.1 writes as `0.1`.
 | `n` | value to format |
 | **returns** | bytes written, or the writer's failure with the persisted prefix |
 
+### put_f64
+
+```mach
+pub fun put_f64(dst: *u8, n: f64) usize
+```
+
+write a 64-bit float in shortest round-trippable decimal into storage
+
+the bytes write_f64 writes. writes exactly the bytes it returns, so FLOAT_MAX
+bytes hold any value.
+
+| Parameter | |
+| :--- | :--- |
+| `dst` | storage for the text |
+| `n` | value to format |
+| **returns** | bytes written, starting at dst |
+
+### put_f32
+
+```mach
+pub fun put_f32(dst: *u8, n: f32) usize
+```
+
+write a 32-bit float in shortest round-trippable decimal into storage
+
+the bytes write_f32 writes, shortest at f32's own precision. writes exactly
+the bytes it returns, so FLOAT_MAX bytes hold any value.
+
+| Parameter | |
+| :--- | :--- |
+| `dst` | storage for the text |
+| `n` | value to format |
+| **returns** | bytes written, starting at dst |
+
 ### write_f16
 
 ```mach
@@ -593,6 +574,68 @@ write a 16-bit float to `precision` significant digits, as write_float_g
 | `precision` | significant digits |
 | **returns** | bytes written, or the writer's failure with the persisted prefix |
 
+### write_float_f
+
+```mach
+pub fun write_float_f(w: *std.io.writer.Writer, fmt: std.math.ieee.Format, bits: u128, places: usize, work: *u32) res[usize, WriteError]
+```
+
+write a float of any ieee.Format row as C's `%.Nf`, rounded half to even at `places` decimals
+
+| Parameter | |
+| :--- | :--- |
+| `w` | target writer |
+| `fmt` | the pattern's format |
+| `bits` | the pattern in the low end |
+| `places` | digits after the point |
+| `work` | storage the digits are found in, a row's WriteGWork type (F64WriteGWork for ieee.F64) or write_float_g_work(fmt) u32 words |
+| **returns** | bytes written, or the writer's failure with the persisted prefix |
+
+### write_f64_f
+
+```mach
+pub fun write_f64_f(w: *std.io.writer.Writer, n: f64, places: usize) res[usize, WriteError]
+```
+
+write a 64-bit float to `places` digits after the point, as write_float_f
+
+| Parameter | |
+| :--- | :--- |
+| `w` | target writer |
+| `n` | value to format |
+| `places` | digits after the point |
+| **returns** | bytes written, or the writer's failure with the persisted prefix |
+
+### write_f32_f
+
+```mach
+pub fun write_f32_f(w: *std.io.writer.Writer, n: f32, places: usize) res[usize, WriteError]
+```
+
+write a 32-bit float to `places` digits after the point, as write_float_f
+
+| Parameter | |
+| :--- | :--- |
+| `w` | target writer |
+| `n` | value to format |
+| `places` | digits after the point |
+| **returns** | bytes written, or the writer's failure with the persisted prefix |
+
+### write_f16_f
+
+```mach
+pub fun write_f16_f(w: *std.io.writer.Writer, n: f16, places: usize) res[usize, WriteError]
+```
+
+write a 16-bit float to `places` digits after the point, as write_float_f
+
+| Parameter | |
+| :--- | :--- |
+| `w` | target writer |
+| `n` | value to format |
+| `places` | digits after the point |
+| **returns** | bytes written, or the writer's failure with the persisted prefix |
+
 ### write_value
 
 ```mach
@@ -614,9 +657,69 @@ is refused at instantiation, since the pack's types are known.
 | `va` | the values to render |
 | **returns** | bytes written, or the writer's failure with the persisted prefix |
 
-## Constants
+### vformat
 
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `DECIMAL_MAX` | `usize` | `20` | the most bytes put_u64 or put_i64 writes |
+```mach
+pub fun vformat(w: *std.io.writer.Writer, fmt: str, va: ...) res[usize, FormatError]
+```
+
+format a comptime-variadic pack into a writer
+
+holes are type-directed `{}` matched to args in order: signed/unsigned int ->
+decimal, str -> text, ptr -> 0xHEX, f64/f32/f16 -> shortest round-trip decimal
+at its own width. specs:
+`{:x}`/`{:X}` hex, `{:b}` binary, `{:c}` low-byte char, `{:N}`/`{:0N}` minimum
+width (right-align, also `{:>N}`), `{:<N}` left-align. `{{` and `}}` are
+literal-brace escapes. a hole that does not parse, or a lone `}`, is written
+as it stands and the scan goes on, returning syntax at the first one. each argument is erased to an Arg where the pack is unrolled, so an
+argument of a type with no rendering is a compile error, and the format scan
+runs in one function shared by every pack shape.
+
+| Parameter | |
+| :--- | :--- |
+| `w` | target writer |
+| `fmt` | format string |
+| `va` | comptime variadic argument pack |
+| **returns** | total bytes written, or the failure; a write failure carries the bytes persisted before it |
+
+### format
+
+```mach
+pub fun format(w: *std.io.writer.Writer, fmt: str, va: ...) res[usize, FormatError]
+```
+
+format a comptime-variadic pack into a writer
+
+thin wrapper that forwards the whole pack to vformat.
+
+| Parameter | |
+| :--- | :--- |
+| `w` | target writer |
+| `fmt` | format string |
+| `va` | comptime variadic argument pack |
+| **returns** | total bytes written, or the failure |
+
+### sprint
+
+```mach
+pub fun sprint(a: *std.allocator.Allocator, fmt: str, va: ...) res[str, FormatError]
+```
+
+format a comptime-variadic pack into a freshly allocated string
+
+the allocating counterpart to `format`/`vformat`: renders the same `{}` holes
+with identical type-directed dispatch and spec vocabulary, but returns a new
+str owned by `a` rather than writing to a Writer. the result is an exact-size,
+null-terminated allocation (str_len + 1 bytes), matching the std.types.string
+allocating constructors and released with text.string.str_free. formats
+twice: a measuring pass over vformat sizes the buffer, then a filling pass
+renders into it, so no growth or trimming is needed. a format error is
+reported before any allocation.
+
+| Parameter | |
+| :--- | :--- |
+| `a` | allocator for the result |
+| `fmt` | format string |
+| `va` | comptime variadic argument pack |
+| **returns** | the formatted string, or the format's failure, or alloc when the allocator refuses the buffer |
 

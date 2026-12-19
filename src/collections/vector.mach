@@ -12,6 +12,7 @@ use std.types.size.usize;
 use A: std.allocator;
 use std.collections.slice;
 use std.collections.slice.Slice;
+use std.collections.vector.storage;
 use std.memory;
 
 $if (capability.HOSTED) {
@@ -109,42 +110,32 @@ pub fun clear[T](vec: *Vector[T]) {
 # additional: number of extra elements to reserve space for
 # ret:        the new capacity, or the allocator's refusal
 pub fun reserve[T](vec: *Vector[T], additional: usize) res[usize, A.Error] {
+    # len never passes cap, so the room left cannot wrap
+    if (vec != nil && vec.cap - vec.len >= additional) {
+        ret res[usize, A.Error].ok{vec.cap};
+    }
+    ret grow[T](vec, additional);
+}
+
+# grow the backing array to hold additional more elements
+#
+# the rare half of reserve, kept out of its callers so their fast path holds
+# only the capacity test. a refused growth leaves the vector as it was.
+# ---
+# vec:        vector to grow, whose room is short of additional
+# additional: number of extra elements to make room for
+# ret:        the new capacity, or the allocator's refusal
+#[cold]
+fun grow[T](vec: *Vector[T], additional: usize) res[usize, A.Error] {
     if (vec == nil) { ret res[usize, A.Error].err{A.Error.invalid{}}; }
 
-    # check for overflow when calculating required capacity
     val required: usize = vec.len + additional;
     if (required < vec.len) {
         ret res[usize, A.Error].err{A.Error.overflow{}};
     }
 
-    # check if we already have enough capacity
-    if (vec.cap >= required) {
-        ret res[usize, A.Error].ok{vec.cap};
-    }
-
-    # calculate new capacity, starting with 8 if empty
-    var new_cap: usize = vec.cap;
-    if (new_cap == 0) { new_cap = 8; }
-
-    # double until we have enough capacity, or until we overflow
-    for (new_cap < required) {
-        val prev: usize = new_cap;
-        new_cap = new_cap * 2;
-
-        if (new_cap < prev) {
-            new_cap = required;
-            brk;
-        }
-    }
-
-    # a first growth has nothing to move, so it is one direct allocation
-    var res_grown: res[*T, A.Error];
-    if (vec.cap == 0) {
-        res_grown = A.allocate[T](vec.a, new_cap);
-    }
-    or {
-        res_grown = A.reallocate[T](vec.a, vec.data, vec.cap, new_cap);
-    }
+    val new_cap:   usize            = storage.capacity_for(vec.cap, required, ~(0::usize));
+    val res_grown: res[*T, A.Error] = storage.regrow[T](vec.a, vec.data, vec.cap, new_cap);
     if (sel res_grown.err) { ret res[usize, A.Error].err{res_grown.err}; }
 
     vec.data = res_grown.ok;
@@ -162,7 +153,7 @@ pub fun ensure[T](vec: *Vector[T], cap: usize) res[usize, A.Error] {
     if (vec == nil)     { ret res[usize, A.Error].err{A.Error.invalid{}}; }
     if (cap <= vec.cap) { ret res[usize, A.Error].ok{vec.cap}; }
 
-    ret reserve[T](vec, cap - vec.len);
+    ret grow[T](vec, cap - vec.len);
 }
 
 # append a value to the vector
@@ -174,7 +165,7 @@ pub fun ensure[T](vec: *Vector[T], cap: usize) res[usize, A.Error] {
 # ret:   the new length, or the allocator's refusal
 pub fun push[T](vec: *Vector[T], value: T) res[usize, A.Error] {
     if (vec == nil || vec.len >= vec.cap) {
-        val res_room: res[usize, A.Error] = reserve[T](vec, 1);
+        val res_room: res[usize, A.Error] = grow[T](vec, 1);
         if (sel res_room.err) { ret res_room; }
     }
 
@@ -269,8 +260,10 @@ pub fun set[T](vec: *Vector[T], index: usize, value: T) opt[T] {
 pub fun insert[T](vec: *Vector[T], index: usize, value: T) res[usize, VectorError] {
     if (index > vec.len) { ret res[usize, VectorError].err{VectorError.bounds{}}; }
 
-    val res_room: res[usize, A.Error] = reserve[T](vec, 1);
-    if (sel res_room.err) { ret res[usize, VectorError].err{VectorError.alloc{res_room.err}}; }
+    if (vec.len >= vec.cap) {
+        val res_room: res[usize, A.Error] = grow[T](vec, 1);
+        if (sel res_room.err) { ret res[usize, VectorError].err{VectorError.alloc{res_room.err}}; }
+    }
 
     memory.move[T](?vec.data[index + 1], ?vec.data[index], vec.len - index);
     vec.data[index] = value;
@@ -328,22 +321,15 @@ pub fun extend[T](vec: *Vector[T], items: Slice[T]) res[usize, A.Error] {
     if (items.size == 0) { ret res[usize, A.Error].ok{vec.len}; }
 
     # a slice into this vector's own buffer moves with it on growth
-    var inner:  bool  = false;
-    var offset: usize = 0;
-    $if ($size_of(T) != 0) {
-        val base: usize = vec.data::usize;
-        val at:   usize = items.data::usize;
-        if (vec.cap != 0 && at >= base && at - base < vec.cap * $size_of(T)) {
-            inner  = true;
-            offset = (at - base) / $size_of(T);
-        }
+    val opt_inner: opt[usize] = storage.own_offset[T](vec.data, vec.cap, items);
+
+    if (vec.cap - vec.len < items.size) {
+        val res_room: res[usize, A.Error] = grow[T](vec, items.size);
+        if (sel res_room.err) { ret res_room; }
     }
 
-    val res_room: res[usize, A.Error] = reserve[T](vec, items.size);
-    if (sel res_room.err) { ret res_room; }
-
     var src: *T = items.data;
-    if (inner) { src = ?vec.data[offset]; }
+    if (sel opt_inner.some) { src = ?vec.data[opt_inner.some]; }
     memory.move[T](?vec.data[vec.len], src, items.size);
     vec.len = vec.len + items.size;
 
@@ -395,15 +381,7 @@ pub fun shrink[T](vec: *Vector[T]) res[usize, A.Error] {
     if (vec.cap == vec.len) { ret res[usize, A.Error].ok{vec.cap}; }
     if (!A.reclaims(vec.a)) { ret res[usize, A.Error].ok{vec.cap}; }
 
-    if (vec.len == 0) {
-        val err_freed: err[A.Error] = A.deallocate[T](vec.a, vec.data, vec.cap);
-        if (sel err_freed.err) { ret res[usize, A.Error].err{err_freed.err}; }
-        vec.data = nil;
-        vec.cap  = 0;
-        ret res[usize, A.Error].ok{0};
-    }
-
-    val res_shrunk: res[*T, A.Error] = A.reallocate[T](vec.a, vec.data, vec.cap, vec.len);
+    val res_shrunk: res[*T, A.Error] = storage.refit[T](vec.a, vec.data, vec.cap, vec.len);
     if (sel res_shrunk.err) { ret res[usize, A.Error].err{res_shrunk.err}; }
     vec.data = res_shrunk.ok;
     vec.cap  = vec.len;

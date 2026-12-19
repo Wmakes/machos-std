@@ -114,7 +114,10 @@ fwd impl.EINTR_MAX_RETRIES;
 # memory
 fwd impl.allocate;
 fwd impl.deallocate;
+fwd impl.reserve;
+fwd impl.commit;
 fwd impl.reallocate;
+fwd impl.grow;
 fwd impl.heap_region_base;
 fwd impl.heap_region_extend;
 fwd impl.protect;
@@ -175,6 +178,7 @@ fwd impl.abort;
 fwd impl.terminate_child;
 fwd impl.setpgid;
 fwd impl.getpgid;
+fwd impl.getsid;
 fwd impl.terminate_group;
 fwd impl.kill_group;
 fwd impl.probe_group;
@@ -187,12 +191,14 @@ fwd impl.spawn_redirected;
 fwd impl.spawn_redirected_grouped;
 fwd impl.spawn_redirected_in;
 fwd impl.spawn_redirected_in_grouped;
+fwd impl.spawn_redirected_in_detached;
 # the kernel takes paths and arguments as bytes, so the native-unit spawns are the spawns themselves
-fwd spawn_native:                       impl.spawn;
-fwd spawn_in_native:                    impl.spawn_in;
-fwd spawn_redirected_native:            impl.spawn_redirected;
-fwd spawn_redirected_in_native:         impl.spawn_redirected_in;
-fwd spawn_redirected_in_grouped_native: impl.spawn_redirected_in_grouped;
+fwd spawn_native:                        impl.spawn;
+fwd spawn_in_native:                     impl.spawn_in;
+fwd spawn_redirected_native:             impl.spawn_redirected;
+fwd spawn_redirected_in_native:          impl.spawn_redirected_in;
+fwd spawn_redirected_in_grouped_native:  impl.spawn_redirected_in_grouped;
+fwd spawn_redirected_in_detached_native: impl.spawn_redirected_in_detached;
 fwd impl.getpid;
 fwd impl.pipe;
 fwd impl.ignore_sigpipe;
@@ -206,6 +212,9 @@ fwd impl.thread_priority;
 fwd impl.set_thread_priority;
 fwd impl.getcwd;
 fwd getcwd_native: impl.getcwd;
+fwd impl.executable_path;
+# the path is bytes, so its native read is the read itself
+fwd executable_path_native: impl.executable_path;
 fwd impl.getenv;
 fwd impl.environ;
 # the environment is the bytes the kernel passed, so its native reads are the reads themselves
@@ -315,6 +324,17 @@ fwd impl.io_queue_unwatch;
 fwd impl.io_queue_poll;
 fwd impl.io_queue_wake;
 fwd impl.io_queue_close;
+fwd impl.WatchPort;
+fwd impl.WatchSlot;
+fwd impl.watch_open;
+fwd impl.watch_close;
+fwd impl.watch_waitable;
+fwd impl.watch_attend;
+fwd impl.watch_leave;
+fwd impl.watch_add;
+fwd impl.watch_drop;
+fwd impl.watch_read;
+fwd watch_add_native: impl.watch_add;
 fwd impl.sock_set_rcvtimeo;
 
 # dns
@@ -334,6 +354,7 @@ fwd impl.thread_wait_until;
 fwd impl.thread_wake;
 fwd impl.thread_block;
 fwd impl.thread_block_enter;
+fwd impl.thread_exit_arm;
 fwd impl.stack_bounds;
 
 # time

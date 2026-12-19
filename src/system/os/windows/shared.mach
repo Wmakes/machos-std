@@ -2,9 +2,10 @@
 #
 # windows has no stable syscall interface. all OS interaction goes through
 # kernel32.dll and ntdll.dll via ext fun declarations, plus ws2_32.dll for
-# sockets, bcrypt.dll for system entropy, advapi32.dll for access control, and
+# sockets, bcrypt.dll for system entropy, advapi32.dll for access control,
+# shell32.dll and ole32.dll for known folders, and
 # api-ms-win-core-synch-l1-2-0.dll for the wait-on-address family. every import
-# carries an explicit `#[library]` decorator naming its providing DLL, so the PE
+# carries an explicit `#[library]` attribute naming its providing DLL, so the PE
 # import directory attributes each to the right DLL rather than the first
 # dependency. a HANDLE-to-fd mapping table bridges the POSIX-style fd interface
 # used by os.mach.
@@ -212,6 +213,17 @@ val STARTUPINFOEXW_SIZE:               usize = 112;
 # single instruction; register_child_grouped resumes it once assigned.
 val CREATE_SUSPENDED:           u32 = 0x00000004;
 val CREATE_UNICODE_ENVIRONMENT: u32 = 0x00000400;
+# a detached child starts with no console at all, so an open of CONIN$ or
+# CONOUT$ in it fails rather than reaching this process's console. chosen over
+# CREATE_NO_WINDOW, which gives the child a new hidden console of its own: a
+# helper that opens it to prompt would then wait for input no one can type.
+val DETACHED_PROCESS: u32 = 0x00000008;
+
+# how a spawn places its child: ungrouped, in its own new job object, or in
+# its own job object with no console
+val SPAWN_PLAIN:    i32 = 0;
+val SPAWN_GROUPED:  i32 = 1;
+val SPAWN_DETACHED: i32 = 2;
 
 # job objects (process groups)
 val JobObjectExtendedLimitInformation:           u32   = 9;
@@ -300,6 +312,21 @@ ext fun VirtualAlloc(p0: ptr, p1: usize, p2: u32, p3: u32) ptr;
 #[library("kernel32")]
 ext fun VirtualFree(p0: ptr, p1: usize, p2: u32) i32;
 #[library("kernel32")]
+ext fun VirtualQuery(p0: ptr, p1: *MemoryInfo, p2: usize) usize;
+
+# MEMORY_BASIC_INFORMATION, what VirtualQuery reports of a run of pages
+rec MemoryInfo {
+    base:               ptr;
+    allocation_base:    ptr;
+    allocation_protect: u32;
+    partition:          u16;
+    region:             usize;
+    state:              u32;
+    protect:            u32;
+    kind:               u32;
+}
+
+#[library("kernel32")]
 ext fun VirtualProtect(p0: ptr, p1: usize, p2: u32, p3: *u32) i32;
 #[library("kernel32")]
 ext fun VirtualLock(p0: ptr, p1: usize) i32;
@@ -385,6 +412,80 @@ ext fun QueryPerformanceFrequency(p0: *i64) i32;
 
 #[library("kernel32")]
 ext fun CreateThread(p0: ptr, p1: usize, p2: usize, p3: ptr, p4: u32, p5: *u32) isize;
+
+# the procedures read at run time from ntdll and the ws2_32 extensions, each called by the platform's convention
+# RtlNtStatusToDosError
+#[convention("platform")]
+def NtStatusToDosErrorFun: fun(i32) u32;
+
+# NtCreateFile
+#[convention("platform")]
+def NtCreateFileFun: fun(*isize, u32, *OBJECT_ATTRIBUTES, *IO_STATUS_BLOCK, *i64, u32, u32, u32, u32, ptr, u32) i32;
+
+# NtReadFile
+#[convention("platform")]
+def NtReadFileFun: fun(isize, isize, ptr, ptr, *IO_STATUS_BLOCK, *u8, u32, *i64, *u32) i32;
+
+# NtWriteFile
+#[convention("platform")]
+def NtWriteFileFun: fun(isize, isize, ptr, ptr, *IO_STATUS_BLOCK, *u8, u32, *i64, *u32) i32;
+
+# NtQueryVolumeInformationFile
+#[convention("platform")]
+def NtVolumeInformationFun: fun(isize, *IO_STATUS_BLOCK, ptr, u32, u32) i32;
+
+# NtSetInformationFile
+#[convention("platform")]
+def NtSetInformationFileFun: fun(isize, *IO_STATUS_BLOCK, ptr, u32, u32) i32;
+
+# RtlDosPathNameToNtPathName_U_WithStatus
+#[convention("platform")]
+def DosPathToNtPathFun: fun(*u16, *UNICODE_STRING, **u16, ptr) i32;
+
+# RtlFreeUnicodeString
+#[convention("platform")]
+def FreeUnicodeStringFun: fun(*UNICODE_STRING);
+
+# NtCreateWaitCompletionPacket
+#[convention("platform")]
+def NtCreateWaitPacketFun: fun(*isize, u32, ptr) i32;
+
+# NtAssociateWaitCompletionPacket
+#[convention("platform")]
+def NtAssociateWaitPacketFun: fun(isize, isize, isize, ptr, ptr, i32, usize, *u8) i32;
+
+# NtCancelWaitCompletionPacket
+#[convention("platform")]
+def NtCancelWaitPacketFun: fun(isize, u8) i32;
+
+# AcceptEx
+#[convention("platform")]
+def AcceptExFun: fun(usize, usize, ptr, u32, u32, u32, *u32, ptr) i32;
+
+# ConnectEx
+#[convention("platform")]
+def ConnectExFun: fun(usize, *u8, i32, ptr, u32, *u32, ptr) i32;
+
+# WSARecvMsg
+#[convention("platform")]
+def WsaRecvMsgFun: fun(usize, ptr, *u32, ptr, ptr) i32;
+
+# WSASendMsg
+#[convention("platform")]
+def WsaSendMsgFun: fun(usize, ptr, u32, *u32, ptr, ptr) i32;
+
+# NtQueryDirectoryFile and NtQueryDirectoryFileEx
+#[convention("platform")]
+def NtQueryDirectoryFun: fun(isize, isize, ptr, ptr, *IO_STATUS_BLOCK, ptr, u32, u32, u8, ptr, u8) i32;
+
+# a CreateThread start routine, whose result is the thread's exit code
+#[convention("platform")]
+def ThreadProcedure: fun(ptr) u32;
+
+# a CreateThread start routine whose exit code std reads elsewhere
+#[convention("platform")]
+def ThreadRoutine: fun(ptr);
+
 #[library("kernel32")]
 ext fun SetThreadDescription(p0: isize, p1: *u16) i32;
 #[library("kernel32")]
@@ -403,6 +504,17 @@ ext fun LocalFree(p0: ptr) ptr;
 ext fun TlsAlloc() u32;
 #[library("kernel32")]
 ext fun TlsSetValue(index: u32, value: ptr) i32;
+#[library("kernel32")]
+ext fun FlsAlloc(callback: os_shared.ExitRoutine) u32;
+#[library("kernel32")]
+ext fun FlsSetValue(index: u32, value: ptr) i32;
+
+# the known folder query lives in shell32.dll, and the allocator it answers
+# with in ole32.dll
+#[library("shell32")]
+ext fun SHGetKnownFolderPath(id: ptr, flags: u32, token: isize, path: **u16) i32;
+#[library("ole32")]
+ext fun CoTaskMemFree(p: ptr);
 
 # access control lives in advapi32.dll
 #[library("advapi32")]
@@ -434,7 +546,7 @@ ext fun EqualSid(first: ptr, second: ptr) i32;
 
 # WaitOnAddress / WakeByAddressSingle live in the synch apiset DLL, not kernel32
 # real windows' kernel32 does not export them (only wine's does), so without
-# the `#[library]` decorator the import binds to kernel32 and the native loader
+# the `#[library]` attribute the import binds to kernel32 and the native loader
 # rejects the exe with STATUS_ENTRYPOINT_NOT_FOUND. pin them to the canonical
 # apiset DLL. see issue #253.
 #[library("synch")]
@@ -443,7 +555,7 @@ ext fun WaitOnAddress(p0: ptr, p1: ptr, p2: usize, p3: u32) i32;
 ext fun WakeByAddressSingle(p0: ptr);
 
 # Winsock2 API imports (ws2_32.dll). each is pinned to the ws2_32 link entry with a
-# `#[library]` decorator; without it an `ext` import binds to the first dependency
+# `#[library]` attribute; without it an `ext` import binds to the first dependency
 # (kernel32.dll) and aborts at call time on a real loader.
 
 #[library("ws2_32")]
@@ -560,6 +672,8 @@ ext fun CreateWaitableTimerExW(p0: ptr, p1: *u16, p2: u32, p3: u32) isize;
 ext fun SetWaitableTimer(p0: isize, p1: *i64, p2: i32, p3: ptr, p4: ptr, p5: i32) i32;
 #[library("kernel32")]
 ext fun GetCurrentDirectoryW(p0: u32, p1: *u16) u32;
+#[library("kernel32")]
+ext fun GetModuleFileNameW(p0: isize, p1: *u16, p2: u32) u32;
 #[library("kernel32")]
 ext fun GetTempPathW(p0: u32, p1: *u16) u32;
 #[library("kernel32")]
@@ -1060,6 +1174,15 @@ fun alloc_fd_using(h: isize, append: bool, allocate_zeroed_page: fun(usize) ptr)
     ret fd;
 }
 
+# the native handle behind one of std's descriptors, for a kernel32 call that
+# takes a HANDLE, such as a console mode query on os.stdout()
+# ---
+# fd:  the descriptor
+# ret: its handle, or INVALID_HANDLE_VALUE when fd names nothing open
+pub fun native_handle(fd: i32) isize {
+    ret get_handle(fd);
+}
+
 fun get_handle(fd: i32) isize {
     fd_spin_lock();
     ensure_fds();
@@ -1373,7 +1496,19 @@ pub fun allocate(size: usize) ptr {
     if (size == 0) {
         ret nil;
     }
-    ret VirtualAlloc(nil, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    # reserve a power of two of four times the size so grow commits in place
+    var span: usize = size;
+    if (size <= ~(0::usize) / 8) {
+        span = 1;
+        for (span < size * 4) { span = span * 2; }
+    }
+    val base: ptr = reserve(span);
+    if (base == nil) { ret nil; }
+    if (commit(base, size) < 0) {
+        deallocate(base, span);
+        ret nil;
+    }
+    ret base;
 }
 
 # release pages allocate returned
@@ -1386,6 +1521,50 @@ pub fun deallocate(p: ptr, size: usize) i64 {
         ret 0;
     }
     if (VirtualFree(p, 0, MEM_RELEASE) != 0) { ret 0; }
+    ret last_error();
+}
+
+# grow a mapping in place by committing its reservation past it, never moved
+#
+# the reservation allocate made has no record but the system's, so VirtualQuery
+# bounds it
+# ---
+# p:        the mapping
+# size:     its size, whole pages
+# new_size: the size wanted, whole pages and larger than size
+# align:    the alignment a moved start would keep, unused
+# ret:      p when grown, or nil with the mapping untouched
+pub fun grow(p: ptr, size: usize, new_size: usize, align: usize) ptr {
+    if (p == nil || new_size <= size) { ret nil; }
+    val tail: ptr   = (p::usize + size)::ptr;
+    val more: usize = new_size - size;
+    var info: MemoryInfo;
+    if (VirtualQuery(tail, ?info, $size_of(MemoryInfo)) == 0)                         { ret nil; }
+    if (info.allocation_base != p || info.state != MEM_RESERVE || info.region < more) { ret nil; }
+    if (commit(tail, more) < 0)                                                       { ret nil; }
+    ret p;
+}
+
+# reserve address space with nothing committed, for commit to make usable a
+# piece at a time
+# ---
+# size: the byte count, rounded up to whole pages by the system
+# ret:  the reservation, released whole with deallocate, or nil when size is 0
+#       or the system refuses
+pub fun reserve(size: usize) ptr {
+    if (size == 0) {
+        ret nil;
+    }
+    ret VirtualAlloc(nil, size, MEM_RESERVE, PAGE_NOACCESS);
+}
+
+# commit reserved pages read-write, charged against the commit limit
+# ---
+# p:    page-aligned start inside a reservation
+# size: bytes to commit
+# ret:  0, or a negative native code
+pub fun commit(p: ptr, size: usize) i64 {
+    if (VirtualAlloc(p, size, MEM_COMMIT, PAGE_READWRITE) != nil) { ret 0; }
     ret last_error();
 }
 
@@ -1691,7 +1870,7 @@ fun ntdll_procedure(name: *u8) ptr {
 fun ntstatus_error(status: i32) i64 {
     val procedure: ptr = ntdll_procedure("RtlNtStatusToDosError");
     if (procedure == nil) { ret EIO; }
-    val convert: fun(i32) u32 = procedure::usize::fun(i32) u32;
+    val convert: NtStatusToDosErrorFun = procedure::usize::NtStatusToDosErrorFun;
     ret win32_error(convert(status));
 }
 
@@ -1921,10 +2100,10 @@ fun native_open_relative_kind(root: isize, name: *u16, name_length: usize, flags
 
     val procedure: ptr = ntdll_procedure("NtCreateFile");
     if (procedure == nil) { ret ENOTSUP; }
-    val create:       fun(*isize, u32, *OBJECT_ATTRIBUTES, *IO_STATUS_BLOCK, *i64, u32, u32, u32, u32, ptr, u32) i32 = procedure::usize::fun(*isize, u32, *OBJECT_ATTRIBUTES, *IO_STATUS_BLOCK, *i64, u32, u32, u32, u32, ptr, u32) i32;
-    var handle:       isize                                                                                          = INVALID_HANDLE_VALUE;
+    val create:       NtCreateFileFun = procedure::usize::NtCreateFileFun;
+    var handle:       isize           = INVALID_HANDLE_VALUE;
     var status_block: IO_STATUS_BLOCK;
-    val status:       i32                                                                                            = create(
+    val status:       i32             = create(
         ?handle,
         desired,
         ?attributes,
@@ -1977,26 +2156,34 @@ fun wide_separator(unit: u16) bool {
     ret unit == '/'::u16 || unit == '\\'::u16;
 }
 
-# a drive-rooted path such as C:\dir names its directory without the working
-# directory, as an absolute path does on posix
-fun wide_drive_rooted(path: *u16) bool {
+# an absolute path names its object without any directory handle, as on
+# posix: drive-rooted (C:\x), root-relative (\x, on the current drive), UNC
+# (\\server\share\x), verbatim (\\?\) and device (\\.\)
+fun wide_absolute(path: *u16) bool {
+    if (wide_separator(path[0])) { ret true; }
     val letter: u16 = path[0] | 0x20;
     ret letter >= 'a'::u16 && letter <= 'z'::u16 && path[1] == ':'::u16 && wide_separator(path[2]);
 }
 
-# open the directory a drive-rooted path's final component sits in, by the W API
+# a verbatim path reaches the object manager unparsed, so only \ separates it
+fun wide_verbatim(path: *u16) bool {
+    ret path[0] == '\\'::u16 && path[1] == '\\'::u16 && path[2] == '?'::u16 && path[3] == '\\'::u16;
+}
+
+# open the directory an absolute path's final component sits in, by the W API.
+# the prefix keeps its trailing separator, which a drive or share root needs
+# and any other directory takes
 fun native_rooted_parent(path: *u16, parent: *NativeParent) i64 {
-    val length: usize = wide_len(path);
-    var last:   usize = length;
-    var at:     usize = 0;
+    val verbatim: bool  = wide_verbatim(path);
+    val length:   usize = wide_len(path);
+    var last:     usize = length;
+    var at:       usize = 0;
     for (at < length) {
-        if (wide_separator(path[at])) { last = at; }
+        if (path[at] == '\\'::u16 || (!verbatim && path[at] == '/'::u16)) { last = at; }
         at = at + 1;
     }
     if (last + 1 >= length) { ret EINVAL; }
-    # the drive's own root keeps its separator
-    var keep: usize = last;
-    if (keep == 2) { keep = 3; }
+    val keep:   usize = last + 1;
     var prefix: WIDE_PATH;
     prefix.size = (keep + 1) * 2;
     prefix.data = allocate(prefix.size)::*u16;
@@ -2017,11 +2204,11 @@ fun native_rooted_parent(path: *u16, parent: *NativeParent) i64 {
     ret 0;
 }
 
-# walk a relative wide path to the directory holding its final component. a
-# drive-rooted path against AT_FDCWD opens its parent directly
+# the directory holding a path's final component: an absolute path's own
+# parent whatever dirfd is, a relative one walked from dirfd
 fun native_parent(dirfd: i32, path: *u16, parent: *NativeParent) i64 {
-    if (path == nil || path[0] == 0 || wide_separator(path[0])) { ret EINVAL; }
-    if (dirfd == AT_FDCWD && wide_drive_rooted(path))           { ret native_rooted_parent(path, parent); }
+    if (path == nil || path[0] == 0) { ret EINVAL; }
+    if (wide_absolute(path))         { ret native_rooted_parent(path, parent); }
     var current: i32  = dirfd;
     var owned:   bool = false;
     if (dirfd == AT_FDCWD) {
@@ -2243,11 +2430,11 @@ pub fun read_at(fd: i32, buffer: *u8, count: usize, offset: u64) i64 {
         positioned_end(fd, handle, saved_offset);
         ret ENOTSUP;
     }
-    val read_file:     fun(isize, isize, ptr, ptr, *IO_STATUS_BLOCK, *u8, u32, *i64, *u32) i32 = procedure::usize::fun(isize, isize, ptr, ptr, *IO_STATUS_BLOCK, *u8, u32, *i64, *u32) i32;
+    val read_file:     NtReadFileFun = procedure::usize::NtReadFileFun;
     var status_block:  IO_STATUS_BLOCK;
-    var byte_offset:   i64                                                                     = offset::i64;
-    val status:        i32                                                                     = read_file(handle, 0, nil, nil, ?status_block, buffer, file_count(count), ?byte_offset, nil);
-    val restore_error: i64                                                                     = positioned_end(fd, handle, saved_offset);
+    var byte_offset:   i64           = offset::i64;
+    val status:        i32           = read_file(handle, 0, nil, nil, ?status_block, buffer, file_count(count), ?byte_offset, nil);
+    val restore_error: i64           = positioned_end(fd, handle, saved_offset);
     if (status < 0 && status != STATUS_END_OF_FILE) { ret ntstatus_error(status); }
     if (restore_error < 0)                          { ret restore_error; }
     if (status == STATUS_END_OF_FILE)               { ret 0; }
@@ -2272,11 +2459,11 @@ pub fun write_at(fd: i32, buffer: *u8, count: usize, offset: u64) i64 {
         positioned_end(fd, handle, saved_offset);
         ret ENOTSUP;
     }
-    val write_file:    fun(isize, isize, ptr, ptr, *IO_STATUS_BLOCK, *u8, u32, *i64, *u32) i32 = procedure::usize::fun(isize, isize, ptr, ptr, *IO_STATUS_BLOCK, *u8, u32, *i64, *u32) i32;
+    val write_file:    NtWriteFileFun = procedure::usize::NtWriteFileFun;
     var status_block:  IO_STATUS_BLOCK;
-    var byte_offset:   i64                                                                     = offset::i64;
-    val status:        i32                                                                     = write_file(handle, 0, nil, nil, ?status_block, buffer, file_count(count), ?byte_offset, nil);
-    val restore_error: i64                                                                     = positioned_end(fd, handle, saved_offset);
+    var byte_offset:   i64            = offset::i64;
+    val status:        i32            = write_file(handle, 0, nil, nil, ?status_block, buffer, file_count(count), ?byte_offset, nil);
+    val restore_error: i64            = positioned_end(fd, handle, saved_offset);
     if (status < 0)        { ret ntstatus_error(status); }
     if (restore_error < 0) { ret restore_error; }
     ret status_block.information::i64;
@@ -2285,10 +2472,10 @@ pub fun write_at(fd: i32, buffer: *u8, count: usize, offset: u64) i64 {
 fun native_posix_unlink_rename(source: isize) i64 {
     val procedure: ptr = ntdll_procedure("NtQueryVolumeInformationFile");
     if (procedure == nil) { ret ENOTSUP; }
-    val query:         fun(isize, *IO_STATUS_BLOCK, ptr, u32, u32) i32 = procedure::usize::fun(isize, *IO_STATUS_BLOCK, ptr, u32, u32) i32;
+    val query:         NtVolumeInformationFun = procedure::usize::NtVolumeInformationFun;
     var status_block:  IO_STATUS_BLOCK;
     var device:        FILE_FS_DEVICE_INFORMATION;
-    val device_status: i32                                             = query(source, ?status_block, (?device)::ptr, $size_of(FILE_FS_DEVICE_INFORMATION)::u32, FILE_FS_DEVICE_INFORMATION_CLASS);
+    val device_status: i32                    = query(source, ?status_block, (?device)::ptr, $size_of(FILE_FS_DEVICE_INFORMATION)::u32, FILE_FS_DEVICE_INFORMATION_CLASS);
     if (device_status < 0)                                               { ret ntstatus_error(device_status); }
     if (status_block.information < $size_of(FILE_FS_DEVICE_INFORMATION)) { ret EIO; }
     if ((device.characteristics & FILE_REMOTE_DEVICE) != 0) {
@@ -2316,7 +2503,7 @@ fun native_posix_unlink_rename(source: isize) i64 {
 # handle: an open handle on the volume, borrowed
 # out:    receives the FILE_SUPPORTS_* and other attribute flags
 # ret:    0, or a negative native code
-fun volume_attributes(query: fun(isize, *IO_STATUS_BLOCK, ptr, u32, u32) i32, handle: isize, out: *u32) i64 {
+fun volume_attributes(query: NtVolumeInformationFun, handle: isize, out: *u32) i64 {
     var block:      IO_STATUS_BLOCK;
     var attributes: FILE_FS_ATTRIBUTE_INFORMATION;
     val status:     i32 = query(handle, ?block, (?attributes)::ptr, $size_of(FILE_FS_ATTRIBUTE_INFORMATION)::u32, FILE_FS_ATTRIBUTE_INFORMATION_CLASS);
@@ -2339,10 +2526,10 @@ pub fun publication_capabilities(fd: i32) i64 {
     if (handle == INVALID_HANDLE_VALUE) { ret EBADF; }
     val procedure: ptr = ntdll_procedure("NtQueryVolumeInformationFile");
     if (procedure == nil) { ret ENOTSUP; }
-    val query:  fun(isize, *IO_STATUS_BLOCK, ptr, u32, u32) i32 = procedure::usize::fun(isize, *IO_STATUS_BLOCK, ptr, u32, u32) i32;
+    val query:  NtVolumeInformationFun = procedure::usize::NtVolumeInformationFun;
     var block:  IO_STATUS_BLOCK;
     var device: FILE_FS_DEVICE_INFORMATION;
-    val result: i32                                             = query(handle, ?block, (?device)::ptr,
+    val result: i32                    = query(handle, ?block, (?device)::ptr,
         $size_of(FILE_FS_DEVICE_INFORMATION)::u32, FILE_FS_DEVICE_INFORMATION_CLASS);
     if (result < 0)                                               { ret ntstatus_error(result); }
     if (block.information < $size_of(FILE_FS_DEVICE_INFORMATION)) { ret EIO; }
@@ -2391,9 +2578,9 @@ fun native_rename_handle(source: isize, root: isize, name: *u16, name_length: us
         output[i] = name[i];
         i         = i + 1;
     }
-    val set_information: fun(isize, *IO_STATUS_BLOCK, ptr, u32, u32) i32 = procedure::usize::fun(isize, *IO_STATUS_BLOCK, ptr, u32, u32) i32;
+    val set_information: NtSetInformationFileFun = procedure::usize::NtSetInformationFileFun;
     var status_block:    IO_STATUS_BLOCK;
-    val status:          i32                                             = set_information(source, ?status_block, storage, rename_size::u32, information_class::u32);
+    val status:          i32                     = set_information(source, ?status_block, storage, rename_size::u32, information_class::u32);
     deallocate(storage, rename_size);
     if (status < 0) { ret ntstatus_error(status); }
     ret 0;
@@ -2411,11 +2598,11 @@ fun native_rename_path(source: isize, path: *u16) i64 {
     val convert_procedure: ptr = ntdll_procedure("RtlDosPathNameToNtPathName_U_WithStatus");
     val free_procedure:    ptr = ntdll_procedure("RtlFreeUnicodeString");
     if (convert_procedure == nil || free_procedure == nil) { ret ENOTSUP; }
-    val convert: fun(*u16, *UNICODE_STRING, **u16, ptr) i32 = convert_procedure::usize::fun(*u16, *UNICODE_STRING, **u16, ptr) i32;
-    val release: fun(*UNICODE_STRING)                       = free_procedure::usize::fun(*UNICODE_STRING);
+    val convert: DosPathToNtPathFun   = convert_procedure::usize::DosPathToNtPathFun;
+    val release: FreeUnicodeStringFun = free_procedure::usize::FreeUnicodeStringFun;
     var native:  UNICODE_STRING;
-    val status:  i32                                        = convert(path, ?native, nil, nil);
-    var result:  i64                                        = 0;
+    val status:  i32                  = convert(path, ?native, nil, nil);
+    var result:  i64                  = 0;
     if (status < 0) { result = ntstatus_error(status); }
     or              { result = native_rename_handle(source, 0, native.buffer, native.length::usize / 2); }
     release(?native);
@@ -2718,9 +2905,9 @@ fun reopen_handle(handle: isize, desired: u32, options: u32, output: *isize) i64
     };
     val procedure: ptr = ntdll_procedure("NtCreateFile");
     if (procedure == nil) { ret ENOTSUP; }
-    val create:       fun(*isize, u32, *OBJECT_ATTRIBUTES, *IO_STATUS_BLOCK, *i64, u32, u32, u32, u32, ptr, u32) i32 = procedure::usize::fun(*isize, u32, *OBJECT_ATTRIBUTES, *IO_STATUS_BLOCK, *i64, u32, u32, u32, u32, ptr, u32) i32;
+    val create:       NtCreateFileFun = procedure::usize::NtCreateFileFun;
     var status_block: IO_STATUS_BLOCK;
-    val status:       i32                                                                                            = create(output, desired | FILE_READ_ATTRIBUTES | SYNCHRONIZE_ACCESS,
+    val status:       i32             = create(output, desired | FILE_READ_ATTRIBUTES | SYNCHRONIZE_ACCESS,
         ?attributes, ?status_block, nil, 0,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
         options, nil, 0);
@@ -3041,10 +3228,10 @@ pub fun handle_identity(handle: isize, out: *identities.Identity) i64 {
     if (out == nil) { ret EINVAL; }
     val procedure: ptr = ntdll_procedure("NtQueryVolumeInformationFile");
     if (procedure == nil) { ret ENOTSUP; }
-    val query:   fun(isize, *IO_STATUS_BLOCK, ptr, u32, u32) i32 = procedure::usize::fun(isize, *IO_STATUS_BLOCK, ptr, u32, u32) i32;
+    val query:   NtVolumeInformationFun = procedure::usize::NtVolumeInformationFun;
     var block:   IO_STATUS_BLOCK;
     var device:  FILE_FS_DEVICE_INFORMATION;
-    val queried: i32                                             = query(handle, ?block, (?device)::ptr,
+    val queried: i32                    = query(handle, ?block, (?device)::ptr,
         $size_of(FILE_FS_DEVICE_INFORMATION)::u32, FILE_FS_DEVICE_INFORMATION_CLASS);
     if (queried < 0)                                              { ret ntstatus_error(queried); }
     if (block.information < $size_of(FILE_FS_DEVICE_INFORMATION)) { ret EIO; }
@@ -3403,9 +3590,9 @@ fun unlink_handle(handle: isize, flags: i32, force: bool) i64 {
     }
     val procedure: ptr = ntdll_procedure("NtSetInformationFile");
     if (procedure == nil) { ret ENOTSUP; }
-    val set_information: fun(isize, *IO_STATUS_BLOCK, ptr, u32, u32) i32 = procedure::usize::fun(isize, *IO_STATUS_BLOCK, ptr, u32, u32) i32;
+    val set_information: NtSetInformationFileFun = procedure::usize::NtSetInformationFileFun;
     var status_block:    IO_STATUS_BLOCK;
-    val status:          i32                                             = set_information(handle, ?status_block, (?disposition)::ptr, size, information_class);
+    val status:          i32                     = set_information(handle, ?status_block, (?disposition)::ptr, size, information_class);
     if (status < 0) { ret ntstatus_error(status); }
     ret 0;
 }
@@ -3713,9 +3900,8 @@ fun directory_advance(cursor: *DirectoryCursor) i64 {
     val entry:  *FdEntry = fd_entry(cursor.fd);
     val handle: isize    = get_handle(cursor.fd);
     if (handle == INVALID_HANDLE_VALUE) { ret directory_failure(cursor, EBADF); }
-    val query: fun(isize, isize, ptr, ptr, *IO_STATUS_BLOCK, ptr, u32, u32, u8, ptr, u8) i32
-        = cursor.procedure::usize::fun(isize, isize, ptr, ptr, *IO_STATUS_BLOCK, ptr, u32, u32, u8, ptr, u8) i32;
-    val name_offset: usize = $offset_of(FILE_DIRECTORY_INFORMATION, file_name);
+    val query:       NtQueryDirectoryFun = cursor.procedure::usize::NtQueryDirectoryFun;
+    val name_offset: usize               = $offset_of(FILE_DIRECTORY_INFORMATION, file_name);
     for {
         var status_block: IO_STATUS_BLOCK = IO_STATUS_BLOCK{};
         val restart:      u8              = (entry.directory_state == DIR_SCAN_START)::u8;
@@ -3921,6 +4107,7 @@ pub fun terminate(code: i64) {
 }
 
 # end the process with exit code 255, never returning
+#[cold]
 #[noreturn]
 pub fun abort() {
     ExitProcess(255);
@@ -4435,9 +4622,17 @@ fun restore_inherit(list: *isize, prev: *u32, n: usize) {
 # but is excluded from the inherit list.
 #
 # slot is a reserved process-table entry owned by the caller: success
-# commits it via register_child (or register_child_grouped when grouped != 0,
+# commits it via register_child (or register_child_grouped when mode is not plain,
 # via job_out); on any failure return the caller must release_proc it.
-fun create_redirected(pathname: *u16, cmdline: *u16, env_block: ptr, cwd: *u16, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, slot: i32, grouped: i32, job_out: *isize) i64 {
+# the creation flags a spawn mode adds: a grouped or detached child starts
+# suspended until its job object holds it, and a detached one with no console
+fun spawn_mode_flags(mode: i32) u32 {
+    if (mode == SPAWN_GROUPED)  { ret CREATE_SUSPENDED; }
+    if (mode == SPAWN_DETACHED) { ret CREATE_SUSPENDED | DETACHED_PROCESS; }
+    ret 0;
+}
+
+fun create_redirected(pathname: *u16, cmdline: *u16, env_block: ptr, cwd: *u16, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, slot: i32, mode: i32, job_out: *isize) i64 {
     var fds: [3]i32;
     fds[0] = stdin_fd;
     fds[1] = stdout_fd;
@@ -4537,8 +4732,7 @@ fun create_redirected(pathname: *u16, cmdline: *u16, env_block: ptr, cwd: *u16, 
     six.StartupInfo.hStdError  = hs[2];
     six.lpAttributeList        = (?attr_buf[0])::ptr;
 
-    var flags: u32 = EXTENDED_STARTUPINFO_PRESENT;
-    if (grouped != 0) { flags = flags | CREATE_SUSPENDED; }
+    val flags: u32 = EXTENDED_STARTUPINFO_PRESENT | spawn_mode_flags(mode);
 
     var pi:           PROCESS_INFORMATION;
     val spawn_result: i64 = create_process(
@@ -4549,8 +4743,8 @@ fun create_redirected(pathname: *u16, cmdline: *u16, env_block: ptr, cwd: *u16, 
     DeleteProcThreadAttributeList((?attr_buf[0])::ptr);
     restore_inherit(?list[0], ?prev[0], n);
     spawn_spin_unlock();
-    if (spawn_result < 0) { ret spawn_result; }
-    if (grouped != 0)     { ret register_child_grouped(pi, slot, job_out); }
+    if (spawn_result < 0)    { ret spawn_result; }
+    if (mode != SPAWN_PLAIN) { ret register_child_grouped(pi, slot, job_out); }
     ret register_child(pi, slot);
 }
 
@@ -4562,15 +4756,14 @@ fun create_redirected(pathname: *u16, cmdline: *u16, env_block: ptr, cwd: *u16, 
 # this create out of a concurrent redirected spawn's window from mark to restore.
 #
 # slot is a reserved process-table entry owned by the caller: success
-# commits it via register_child (or register_child_grouped when grouped != 0,
+# commits it via register_child (or register_child_grouped when mode is not plain,
 # via job_out); on any failure return the caller must release_proc it.
-fun create_inherit(pathname: *u16, cmdline: *u16, env_block: ptr, cwd: *u16, slot: i32, grouped: i32, job_out: *isize) i64 {
+fun create_inherit(pathname: *u16, cmdline: *u16, env_block: ptr, cwd: *u16, slot: i32, mode: i32, job_out: *isize) i64 {
     var si: STARTUPINFOW;
     zero_bytes((?si)::*u8, STARTUPINFOW_SIZE);
     si.cb = STARTUPINFOW_SIZE::u32;
 
-    var flags: u32 = 0;
-    if (grouped != 0) { flags = CREATE_SUSPENDED; }
+    val flags: u32 = spawn_mode_flags(mode);
 
     var pi: PROCESS_INFORMATION;
     spawn_spin_lock();
@@ -4580,8 +4773,8 @@ fun create_inherit(pathname: *u16, cmdline: *u16, env_block: ptr, cwd: *u16, slo
         env_block, cwd,
         (?si)::*u8, (?pi)::*u8);
     spawn_spin_unlock();
-    if (spawn_result < 0) { ret spawn_result; }
-    if (grouped != 0)     { ret register_child_grouped(pi, slot, job_out); }
+    if (spawn_result < 0)    { ret spawn_result; }
+    if (mode != SPAWN_PLAIN) { ret register_child_grouped(pi, slot, job_out); }
     ret register_child(pi, slot);
 }
 
@@ -4741,29 +4934,64 @@ pub fun spawn_redirected_native(pathname: *u16, argv: **u16, envp: NativeEnviron
 # cwd:      working directory for the child, or nil to inherit
 # ret:      child PID on success, or negative errno
 pub fun spawn_redirected_in_native(pathname: *u16, argv: **u16, envp: NativeEnvironment, cwd: *u16, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
-    ret spawn_argv_in(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, 0, nil);
+    ret spawn_argv_in(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, SPAWN_PLAIN, nil);
 }
 
 # spawn as spawn_redirected_in_grouped does, from nul-terminated UTF-16 given as is
 pub fun spawn_redirected_in_grouped_native(pathname: *u16, argv: **u16, envp: NativeEnvironment, cwd: *u16, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, job_out: *isize) i64 {
-    ret spawn_argv_in(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, 1, job_out);
+    ret spawn_argv_in(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, SPAWN_GROUPED, job_out);
+}
+
+# spawn a child with redirected streams and an explicit working directory,
+# placed in its own new job object with no console
+#
+# identical to spawn_redirected_in_grouped except the child is created with
+# DETACHED_PROCESS, so it has no console and an open of CONIN$ or CONOUT$ in it
+# fails. handles redirected to pipes, files or the null device work as
+# before. a stream left to inherit (-1) that is a console handle does not:
+# the child has no console for it to name, so redirect all three streams of a
+# detached child. a console program the child starts in turn has no console
+# to inherit and gets a new one of its own, in a window, unless the child
+# starts it with CREATE_NO_WINDOW or DETACHED_PROCESS.
+# ---
+# pathname:  path to executable
+# argv:      null-terminated argument array
+# envp:      the child's environment, given entries or inherited
+# cwd:       working directory for the child, or nil to inherit
+# stdin_fd:  descriptor to install as the child's stdin, or -1 to inherit
+# stdout_fd: descriptor to install as the child's stdout, or -1 to inherit
+# stderr_fd: descriptor to install as the child's stderr, or -1 to inherit
+# job_out:   receives the tracked child group token on success
+# ret:       child PID on success, or negative errno (job_out untouched)
+pub fun spawn_redirected_in_detached(pathname: *u8, argv: **u8, envp: Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, job_out: *isize) i64 {
+    var names:     PROCESS_NAMES;
+    val converted: i64 = process_names(pathname, argv, envp, cwd, ?names);
+    if (converted < 0) { ret converted; }
+    val result: i64 = spawn_redirected_in_detached_native(names.path.data, names.args.units, names.envp, names.cwd.data, stdin_fd, stdout_fd, stderr_fd, job_out);
+    process_names_dnit(?names);
+    ret result;
+}
+
+# spawn as spawn_redirected_in_detached does, from nul-terminated UTF-16 given as is
+pub fun spawn_redirected_in_detached_native(pathname: *u16, argv: **u16, envp: NativeEnvironment, cwd: *u16, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, job_out: *isize) i64 {
+    ret spawn_argv_in(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, SPAWN_DETACHED, job_out);
 }
 
 # join a wide argv into the command line every argv spawn runs, by the rules
 # the child's runtime splits it by. a program name holding a double quote has
 # no spelling under those rules and is refused with EINVAL
-fun spawn_argv_in(pathname: *u16, argv: **u16, envp: NativeEnvironment, cwd: *u16, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, grouped: i32, job_out: *isize) i64 {
+fun spawn_argv_in(pathname: *u16, argv: **u16, envp: NativeEnvironment, cwd: *u16, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, mode: i32, job_out: *isize) i64 {
     if (pathname == nil || argv == nil) { ret EINVAL; }
     var line:   [COMMAND_LINE_UNITS]u16;
     val joined: crt_line.Joined = crt_line.join(argv, ?line[0], COMMAND_LINE_UNITS);
     if (sel joined.overflow)        { ret E2BIG; }
     if (sel joined.unrepresentable) { ret EINVAL; }
-    ret spawn_line_in(pathname, ?line[0], envp, cwd, stdin_fd, stdout_fd, stderr_fd, grouped, job_out);
+    ret spawn_line_in(pathname, ?line[0], envp, cwd, stdin_fd, stdout_fd, stderr_fd, mode, job_out);
 }
 
 # spawn from a writable native command line with redirected streams and a
 # working directory. the shared tail of the argv spawns and spawn_command_line
-fun spawn_line_in(pathname: *u16, cmdline: *u16, envp: NativeEnvironment, cwd: *u16, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, grouped: i32, job_out: *isize) i64 {
+fun spawn_line_in(pathname: *u16, cmdline: *u16, envp: NativeEnvironment, cwd: *u16, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, mode: i32, job_out: *isize) i64 {
     # inherit is CreateProcessW's NULL environment, the parent's own block
     var env_size:  usize = 0;
     var env_error: i64   = 0;
@@ -4790,10 +5018,10 @@ fun spawn_line_in(pathname: *u16, cmdline: *u16, envp: NativeEnvironment, cwd: *
     var job: isize = 0;
     var r:   i64   = 0;
     if (stdin_fd == -1 && stdout_fd == -1 && stderr_fd == -1) {
-        r = create_inherit(pathname, cmdline, env_block, cwd, slot, grouped, ?job);
+        r = create_inherit(pathname, cmdline, env_block, cwd, slot, mode, ?job);
     }
     or {
-        r = create_redirected(pathname, cmdline, env_block, cwd, stdin_fd, stdout_fd, stderr_fd, slot, grouped, ?job);
+        r = create_redirected(pathname, cmdline, env_block, cwd, stdin_fd, stdout_fd, stderr_fd, slot, mode, ?job);
     }
     if (env_block != nil) {
         deallocate(env_block, env_size);
@@ -4802,7 +5030,7 @@ fun spawn_line_in(pathname: *u16, cmdline: *u16, envp: NativeEnvironment, cwd: *
         release_proc(slot);
         ret r;
     }
-    if (grouped != 0) { @job_out = job; }
+    if (mode != SPAWN_PLAIN) { @job_out = job; }
     ret r;
 }
 
@@ -4837,7 +5065,7 @@ pub fun spawn_command_line(application: *u8, command_line: *u8, envp: Environmen
     result = process_wide(command_line, str_len(command_line), ?line);
     if (result >= 0 && cwd != nil) { result = process_wide(cwd, str_len(cwd), ?directory); }
     if (result >= 0)               { result = process_spawn_environment(envp, ?environment, ?native_envp); }
-    if (result >= 0)               { result = spawn_line_in(path.data, line.data, native_envp, directory.data, -1, -1, -1, 0, nil); }
+    if (result >= 0)               { result = spawn_line_in(path.data, line.data, native_envp, directory.data, -1, -1, -1, SPAWN_PLAIN, nil); }
     process_list_dnit(?environment);
     if (directory.data != nil) { process_wide_dnit(?directory); }
     if (line.data != nil)      { process_wide_dnit(?line); }
@@ -4950,10 +5178,10 @@ pub fun process_watch(queue: *os_shared.IoQueue, pid: i64, context: u64) i64 {
     val create_procedure:    ptr = ntdll_procedure("NtCreateWaitCompletionPacket");
     val associate_procedure: ptr = ntdll_procedure("NtAssociateWaitCompletionPacket");
     if (create_procedure == nil || associate_procedure == nil) { ret ENOTSUP; }
-    val create:    fun(*isize, u32, ptr) i32                               = create_procedure::usize::fun(*isize, u32, ptr) i32;
-    val associate: fun(isize, isize, isize, ptr, ptr, i32, usize, *u8) i32 = associate_procedure::usize::fun(isize, isize, isize, ptr, ptr, i32, usize, *u8) i32;
-    var packet:    isize                                                   = 0;
-    val created:   i32                                                     = create(?packet, GENERIC_ALL, nil);
+    val create:    NtCreateWaitPacketFun    = create_procedure::usize::NtCreateWaitPacketFun;
+    val associate: NtAssociateWaitPacketFun = associate_procedure::usize::NtAssociateWaitPacketFun;
+    var packet:    isize                    = 0;
+    val created:   i32                      = create(?packet, GENERIC_ALL, nil);
     if (created < 0) { ret ntstatus_error(created); }
     var signaled:   u8  = 0;
     val associated: i32 = associate(packet, queue.handle::isize, child, nil, context::usize::ptr, 0, 0, ?signaled);
@@ -4973,7 +5201,7 @@ pub fun process_unwatch(queue: *os_shared.IoQueue, watch: i64) i64 {
     val cancel_procedure: ptr = ntdll_procedure("NtCancelWaitCompletionPacket");
     var result:           i64 = 0;
     if (cancel_procedure != nil) {
-        val cancel: fun(isize, u8) i32 = cancel_procedure::usize::fun(isize, u8) i32;
+        val cancel: NtCancelWaitPacketFun = cancel_procedure::usize::NtCancelWaitPacketFun;
         # a packet that already completed and was taken has nothing to cancel, which is no failure
         cancel(watch::isize, 1);
     }
@@ -5343,6 +5571,96 @@ pub fun getcwd_native(buf: *u16, size: usize) i64 {
     ret length;
 }
 
+# a known folder's path in UTF-8, as SHGetKnownFolderPath gives it for the
+# current user
+#
+# below size the path is copied with its terminator, otherwise nothing is
+# written and its full length is returned. a path with no UTF-8 spelling is
+# EINVAL
+# ---
+# id:   the folder's KNOWNFOLDERID, 16 bytes in the GUID layout
+# buf:  destination buffer
+# size: buffer capacity in bytes, including room for the terminator
+# ret:  length of the path in bytes, excluding the terminator, or a negative
+#       native code: the mapped Win32 error, or the negative HRESULT of any
+#       other refusal
+pub fun known_folder(id: ptr, buf: *u8, size: usize) i64 {
+    var wide: *u16 = nil;
+    val rc:   i32  = SHGetKnownFolderPath(id, 0, 0, ?wide);
+    if (rc < 0) {
+        CoTaskMemFree(wide::ptr);
+        ret hresult_error(rc);
+    }
+    val result: i64 = process_utf8_read(wide, wide_len(wide), buf, size);
+    CoTaskMemFree(wide::ptr);
+    ret result;
+}
+
+# a failed HRESULT as a native code: a Win32 error carried in one is mapped as
+# that error, any other stays the negative HRESULT
+fun hresult_error(rc: i32) i64 {
+    val bits: u32 = rc:~u32;
+    if ((bits & 0xffff0000) == 0x80070000) { ret win32_error(bits & 0xffff); }
+    ret rc::i64;
+}
+
+# the units GetModuleFileNameW is first offered, and the most it can need: the
+# longest path windows admits and its terminator
+val MODULE_PATH_PROBE: usize = 512;
+val MODULE_PATH_MAX:   usize = 32768;
+
+# get the absolute path of the running executable in UTF-16 units, as
+# GetModuleFileNameW gives it: a path that holds an unpaired surrogate is
+# reported as it is. GetModuleFileNameW truncates to the capacity and returns
+# it, so a path that fills the buffer is ERANGE, as getcwd_native reports one
+# that does not fit
+# ---
+# buf:  destination buffer
+# size: buffer capacity in units, including room for the terminator
+# ret:  length of the path in units, excluding the terminator, or a negative
+#       native code
+pub fun executable_path_native(buf: *u16, size: usize) i64 {
+    if (size == 0) { ret ERANGE; }
+    var capacity: u32 = 0xffffffff;
+    if (size < 0xffffffff) { capacity = size::u32; }
+    val units: u32 = GetModuleFileNameW(0, buf, capacity);
+    if (units == 0)        { ret last_error(); }
+    if (units >= capacity) { ret ERANGE; }
+    ret units::i64;
+}
+
+# get the absolute path of the running executable in UTF-8
+#
+# reads the units into a buffer that doubles from MODULE_PATH_PROBE until the
+# path fits, then converts them once. a path with no UTF-8 spelling is EINVAL,
+# and one that does not fit `size` is ERANGE, as getcwd reports it
+# ---
+# buf:  destination buffer
+# size: buffer capacity in bytes, including room for the terminator
+# ret:  length of the path, excluding the terminator, or a negative native code
+pub fun executable_path(buf: *u8, size: usize) i64 {
+    var capacity: usize = MODULE_PATH_PROBE;
+    for {
+        val bytes: usize = capacity * 2;
+        val data:  *u16  = allocate(bytes)::*u16;
+        if (data == nil) { ret ENOMEM; }
+        val units: i64 = executable_path_native(data, capacity);
+        if (units == ERANGE && capacity < MODULE_PATH_MAX) {
+            deallocate(data::ptr, bytes);
+            capacity = capacity * 2;
+            cnt;
+        }
+        if (units < 0) {
+            deallocate(data::ptr, bytes);
+            ret units;
+        }
+        val result: i64 = process_utf8_read(data, units::usize, buf, size);
+        deallocate(data::ptr, bytes);
+        if (result >= 0 && result::usize >= size) { ret ERANGE; }
+        ret result;
+    }
+}
+
 # look up an environment variable by name
 #
 # when the value fits (ret < cap) it is copied and null-terminated.
@@ -5685,6 +6003,41 @@ fun thread_block_leave() {
     if (atomic.load(?block_index_state) == 2) { TlsSetValue(block_index, nil); }
 }
 
+# the fiber-local index whose callback runs the routine a thread was armed with:
+# 0 = untouched, 1 = one thread is allocating it, 2 = ready, 3 = refused
+var exit_index_state: i64 = 0;
+var exit_index:       u32 = 0;
+var exit_index_error: i64 = 0;
+
+# run f(arg) when the calling thread ends, through a fiber-local callback
+#
+# the index is allocated once, with the f of the first call as its callback, so
+# every call in a process passes the same routine. windows runs it as the thread
+# exits, and not for threads ExitProcess ends
+# ---
+# ret: 0 once armed, or the refusal of FlsAlloc or FlsSetValue
+pub fun thread_exit_arm(f: os_shared.ExitRoutine, arg: ptr) i64 {
+    val state: i64 = atomic.load(?exit_index_state);
+    if (state != 2) {
+        if (state == 3) { ret exit_index_error; }
+        var expected: i64 = 0;
+        if (atomic.cas(?exit_index_state, ?expected, 1)) {
+            val index: u32 = FlsAlloc(f);
+            if (index == TLS_OUT_OF_INDEXES) {
+                exit_index_error = last_error();
+                atomic.store(?exit_index_state, 3);
+                ret exit_index_error;
+            }
+            exit_index = index;
+            atomic.store(?exit_index_state, 2);
+        }
+        for (atomic.load(?exit_index_state) == 1) { atomic.spin_hint(); }
+        if (atomic.load(?exit_index_state) == 3) { ret exit_index_error; }
+    }
+    if (FlsSetValue(exit_index, arg) == 0) { ret last_error(); }
+    ret 0;
+}
+
 # the calling thread's TEB, without a system call
 fun teb_address() usize {
     var teb: usize = 0;
@@ -5801,6 +6154,7 @@ rec ThreadStart {
 
 val THREAD_START_SIZE: usize = 4096;
 
+#[convention("platform")]
 fun thread_trampoline(arg: ptr) {
     # the spawning thread allocated the index, so only an out-of-memory
     # expansion slot refuses this, and the thread then reads as blockless
@@ -5894,9 +6248,9 @@ pub fun thread_spawn(
     start.owner_size       = owner_size;
     start.run              = 0;
 
-    var tid:   u32      = 0;
-    val tramp: fun(ptr) = thread_trampoline;
-    val h:     isize    = CreateThread(
+    var tid:   u32           = 0;
+    val tramp: ThreadRoutine = thread_trampoline;
+    val h:     isize         = CreateThread(
         nil,
         stack_reserve,
         tramp::usize,
@@ -5999,9 +6353,9 @@ test thread_start__injected_failures_release_resources {
     start.owner_size       = 4096;
     start.run              = 0;
 
-    var tid:    u32      = 0;
-    val tramp:  fun(ptr) = thread_trampoline;
-    val handle: isize    = CreateThread(nil, 65536, tramp::usize, start_mem, 0, ?tid);
+    var tid:    u32           = 0;
+    val tramp:  ThreadRoutine = thread_trampoline;
+    val handle: isize         = CreateThread(nil, 65536, tramp::usize, start_mem, 0, ?tid);
     if (handle == 0) {
         deallocate(start_mem, THREAD_START_SIZE);
         deallocate(owner, 4096);
@@ -6143,10 +6497,10 @@ pub fun io_queue_detach(queue: *os_shared.IoQueue, resource: usize) i64 {
     if (queue == nil || queue.handle == 0 || resource == INVALID_SOCKET) { ret EINVAL; }
     val procedure: ptr = ntdll_procedure("NtSetInformationFile");
     if (procedure == nil) { ret ENOTSUP; }
-    val set_information: fun(isize, *IO_STATUS_BLOCK, ptr, u32, u32) i32 = procedure::usize::fun(isize, *IO_STATUS_BLOCK, ptr, u32, u32) i32;
-    var information:     FILE_COMPLETION_INFORMATION                     = FILE_COMPLETION_INFORMATION{port: 0, key: 0};
+    val set_information: NtSetInformationFileFun     = procedure::usize::NtSetInformationFileFun;
+    var information:     FILE_COMPLETION_INFORMATION = FILE_COMPLETION_INFORMATION{port: 0, key: 0};
     var status_block:    IO_STATUS_BLOCK;
-    val status:          i32                                             = set_information(resource::isize, ?status_block, (?information)::ptr, $size_of(FILE_COMPLETION_INFORMATION)::u32, FILE_REPLACE_COMPLETION_INFORMATION);
+    val status:          i32                         = set_information(resource::isize, ?status_block, (?information)::ptr, $size_of(FILE_COMPLETION_INFORMATION)::u32, FILE_REPLACE_COMPLETION_INFORMATION);
     if (status < 0) { ret ntstatus_error(status); }
     ret 0;
 }
@@ -6249,6 +6603,426 @@ pub fun io_queue_close(queue: *os_shared.IoQueue) i64 {
     queue.handle = 0;
     queue.wake   = 0;
     ret 0;
+}
+
+# watching
+
+#[library("kernel32")]
+ext fun CreateEventW(p0: ptr, p1: i32, p2: i32, p3: *u16) isize;
+#[library("kernel32")]
+ext fun SetEvent(p0: isize) i32;
+#[library("kernel32")]
+ext fun ResetEvent(p0: isize) i32;
+#[library("kernel32")]
+ext fun GetFinalPathNameByHandleW(p0: isize, p1: *u16, p2: u32, p3: u32) u32;
+#[library("kernel32")]
+ext fun ReadDirectoryChangesW(p0: isize, p1: ptr, p2: u32, p3: i32, p4: u32, p5: *u32, p6: ptr, p7: ptr) i32;
+#[library("kernel32")]
+ext fun GetOverlappedResult(p0: isize, p1: ptr, p2: *u32, p3: i32) i32;
+
+val FILE_LIST_DIRECTORY:           u32 = 0x00000001;
+val FILE_FLAG_OVERLAPPED:          u32 = 0x40000000;
+val FILE_NOTIFY_CHANGE_FILE_NAME:  u32 = 0x00000001;
+val FILE_NOTIFY_CHANGE_DIR_NAME:   u32 = 0x00000002;
+val FILE_NOTIFY_CHANGE_ATTRIBUTES: u32 = 0x00000004;
+val FILE_NOTIFY_CHANGE_SIZE:       u32 = 0x00000008;
+val FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x00000010;
+val FILE_NOTIFY_CHANGE_CREATION:   u32 = 0x00000040;
+val ERROR_IO_INCOMPLETE:           u32 = 996;
+val ERROR_NOTIFY_ENUM_DIR:         u32 = 1022;
+val CSTR_EQUAL:                    i32 = 2;
+
+# a name was added to the directory, removed from it or renamed in it
+val WATCH_ENTRY_CHANGES: u32 = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME;
+# the same, or a file in it was written or its status changed
+val WATCH_FILE_CHANGES: u32 = WATCH_ENTRY_CHANGES | FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_CREATION;
+
+# the header of one change record, before its name
+val WATCH_RECORD: usize = 12;
+# the bytes one read of a directory's changes takes, in 4-byte words. a read
+# that would not fit comes back empty, which is a change like any other
+val WATCH_WORDS: usize = 512;
+# the longest name a directory holds, in units
+val WATCH_NAME_MAX: usize = 255;
+
+# one watch, held by its caller at a fixed address from watch_add to watch_drop
+#
+# every watch is an overlapped read of a directory's changes: the directory's
+# own for its names, and for a file the directory that holds it, filtered by
+# the file's name there, so the watch outlives a file replaced by a rename
+# over it
+# ---
+# next:       the slot added before this one
+# prev:       the slot added after it
+# port:       the watcher it is added to, nil when it is not added
+# handle:     the directory, 0 once it left
+# kind:       WATCH_ENTRIES or WATCH_FILE
+# length:     the units of name
+# reading:    a read is outstanding, and writes overlapped and buffer when it ends
+# overlapped: the outstanding read's block
+# name:       for a file, its name in its directory
+# buffer:     the change records the read fills
+pub rec WatchSlot {
+    next:       *WatchSlot;
+    prev:       *WatchSlot;
+    port:       *WatchPort;
+    handle:     isize;
+    kind:       u32;
+    length:     u32;
+    reading:    bool;
+    overlapped: OVERLAPPED;
+    name:       [256]u16;
+    buffer:     [WATCH_WORDS]u32;
+}
+
+# a watcher: an event every finished read signals and the slots reading, held
+# by its caller at a fixed address from watch_open to watch_close
+# ---
+# head:   the slots added, newest first
+# event:  manual-reset, set when a read of any slot ends, 0 when closed
+# packet: the wait packet that reports event on a queue, 0 when attending none
+pub rec WatchPort {
+    head:   *WatchSlot;
+    event:  isize;
+    packet: isize;
+}
+
+# open a watcher with no watches
+# ---
+# port: receives the watcher
+# ret:  0, or a negative native code
+pub fun watch_open(port: *WatchPort) i64 {
+    if (port == nil) { ret EINVAL; }
+    port.head   = nil;
+    port.event  = 0;
+    port.packet = 0;
+    val event: isize = CreateEventW(nil, 1, 0, nil);
+    if (event == 0) { ret last_error(); }
+    port.event = event;
+    ret 0;
+}
+
+# whether a slot's read has yet to end
+fun watch_outstanding(slot: *WatchSlot) bool {
+    var bytes: u32 = 0;
+    if (GetOverlappedResult(slot.handle, (?slot.overlapped)::ptr, ?bytes, 0) != 0) { ret false; }
+    ret GetLastError() == ERROR_IO_INCOMPLETE;
+}
+
+# end a slot's read and close its directory. a cancelled read still writes the
+# slot's block, so the slot is the caller's again only once it has
+fun watch_release(port: *WatchPort, slot: *WatchSlot) {
+    if (slot.handle == 0) { ret; }
+    if (slot.reading) {
+        CancelIoEx(slot.handle, (?slot.overlapped)::ptr);
+        for (watch_outstanding(slot)) {
+            ResetEvent(port.event);
+            if (!watch_outstanding(slot)) { brk; }
+            WaitForSingleObject(port.event, INFINITE);
+        }
+        # the wait took the signal of any other slot's read that ended meanwhile
+        SetEvent(port.event);
+        slot.reading = false;
+    }
+    CloseHandle(slot.handle);
+    slot.handle = 0;
+}
+
+# take the watcher off a queue watch_attend put it on
+# ---
+# ret: 0, also when it was not attending, or a negative native code
+pub fun watch_leave(port: *WatchPort, queue: *os_shared.IoQueue) i64 {
+    if (port == nil)      { ret EINVAL; }
+    if (port.packet == 0) { ret 0; }
+    val cancel_procedure: ptr = ntdll_procedure("NtCancelWaitCompletionPacket");
+    if (cancel_procedure != nil) {
+        val cancel: NtCancelWaitPacketFun = cancel_procedure::usize::NtCancelWaitPacketFun;
+        # removes the completion it queued and nobody took
+        cancel(port.packet, 1);
+    }
+    var result: i64 = 0;
+    if (CloseHandle(port.packet) == 0) { result = last_error(); }
+    port.packet = 0;
+    ret result;
+}
+
+# close a watcher, ending every watch added to it and leaving the queue it
+# attends. a watcher already closed is 0
+# ---
+# ret: 0, EINVAL for nil, or a negative native code
+pub fun watch_close(port: *WatchPort) i64 {
+    if (port == nil)     { ret EINVAL; }
+    if (port.event == 0) { ret 0; }
+    var slot: *WatchSlot = port.head;
+    for (slot != nil) {
+        val next: *WatchSlot = slot.next;
+        watch_release(port, slot);
+        slot.next = nil;
+        slot.prev = nil;
+        slot.port = nil;
+        slot      = next;
+    }
+    port.head = nil;
+    var result: i64 = watch_leave(port, nil);
+    if (CloseHandle(port.event) == 0 && result == 0) { result = last_error(); }
+    port.event = 0;
+    ret result;
+}
+
+# what a wait can watch beside others: signalled once a notice can be read
+pub fun watch_waitable(port: *WatchPort) os_shared.Waitable {
+    ret os_shared.Waitable{native: port.event::usize};
+}
+
+# have queue's wait return once the watcher has a notice to read: a wait
+# completion packet (windows 8 and later) makes the watcher's event a
+# completion on the queue's port. the queue reports it once: a call for a
+# watcher already attending arms it again, and reports at once when a notice
+# is waiting
+# ---
+# context: the nonzero context the queue's event carries, as its overlapped pointer
+# ret:     0, or a negative native code
+pub fun watch_attend(port: *WatchPort, queue: *os_shared.IoQueue, context: u64) i64 {
+    if (port == nil || port.event == 0 || queue == nil || queue.handle == 0 || context == 0) { ret EINVAL; }
+    val create_procedure:    ptr = ntdll_procedure("NtCreateWaitCompletionPacket");
+    val associate_procedure: ptr = ntdll_procedure("NtAssociateWaitCompletionPacket");
+    val cancel_procedure:    ptr = ntdll_procedure("NtCancelWaitCompletionPacket");
+    if (create_procedure == nil || associate_procedure == nil || cancel_procedure == nil) { ret ENOTSUP; }
+    val associate: NtAssociateWaitPacketFun = associate_procedure::usize::NtAssociateWaitPacketFun;
+    if (port.packet == 0) {
+        val create:  NtCreateWaitPacketFun = create_procedure::usize::NtCreateWaitPacketFun;
+        var packet:  isize                 = 0;
+        val created: i32                   = create(?packet, GENERIC_ALL, nil);
+        if (created < 0) { ret ntstatus_error(created); }
+        port.packet = packet;
+    }
+    or {
+        # a packet is associated once at a time: take back the wait it holds, or the completion it queued
+        val cancel: NtCancelWaitPacketFun = cancel_procedure::usize::NtCancelWaitPacketFun;
+        cancel(port.packet, 1);
+    }
+    var signaled:   u8  = 0;
+    val associated: i32 = associate(port.packet, queue.handle::isize, port.event, nil, context::usize::ptr, 0, 0, ?signaled);
+    if (associated < 0) { ret ntstatus_error(associated); }
+    ret 0;
+}
+
+# start a slot's read of its directory's changes
+# ---
+# ret: 0, or a negative native code
+fun watch_issue(port: *WatchPort, slot: *WatchSlot) i64 {
+    var changes: u32 = WATCH_ENTRY_CHANGES;
+    if (slot.kind == os_shared.WATCH_FILE) { changes = WATCH_FILE_CHANGES; }
+    slot.overlapped.internal      = 0;
+    slot.overlapped.internal_high = 0;
+    slot.overlapped.offset        = 0;
+    slot.overlapped.offset_high   = 0;
+    slot.overlapped.event         = port.event;
+    if (ReadDirectoryChangesW(slot.handle, (?slot.buffer[0])::ptr, (WATCH_WORDS * 4)::u32, 0, changes, nil, (?slot.overlapped)::ptr, nil) == 0) {
+        ret last_error();
+    }
+    slot.reading = true;
+    ret 0;
+}
+
+# whether a file's slot is named by one of the records its read filled
+fun watch_named(slot: *WatchSlot, bytes: usize) bool {
+    val base: usize = (?slot.buffer[0])::usize;
+    var at:   usize = 0;
+    for (at + WATCH_RECORD <= bytes) {
+        val record: usize = base + at;
+        val next:   u32   = @(record::*u32);
+        val units:  usize = (@((record + 8)::*u32) / 2)::usize;
+        if (units == slot.length::usize && at + WATCH_RECORD + units * 2 <= bytes) {
+            if (CompareStringOrdinal((record + WATCH_RECORD)::*u16, units::i32, ?slot.name[0], units::i32, 1) == CSTR_EQUAL) { ret true; }
+        }
+        if (next == 0) { brk; }
+        at = at + next::usize;
+    }
+    ret false;
+}
+
+# the notice a slot's ended read is, 0 for none, with its next read started
+fun watch_take(port: *WatchPort, slot: *WatchSlot) u32 {
+    var bytes: u32 = 0;
+    var kind:  u32 = 0;
+    slot.reading = false;
+    if (GetOverlappedResult(slot.handle, (?slot.overlapped)::ptr, ?bytes, 0) != 0) {
+        # a read that did not fit its buffer comes back empty
+        if (bytes == 0 || slot.kind == os_shared.WATCH_ENTRIES || watch_named(slot, bytes::usize)) { kind = os_shared.WATCH_CHANGED; }
+    }
+    or (GetLastError() == ERROR_NOTIFY_ENUM_DIR) {
+        kind = os_shared.WATCH_CHANGED;
+    }
+    or {
+        # the directory was removed, or its volume left
+        kind = os_shared.WATCH_GONE;
+    }
+    if (kind != os_shared.WATCH_GONE && watch_issue(port, slot) < 0) { kind = os_shared.WATCH_GONE; }
+    if (kind == os_shared.WATCH_GONE) {
+        CloseHandle(slot.handle);
+        slot.handle = 0;
+    }
+    ret kind;
+}
+
+# the units of a handle's path the stack holds before the heap is asked
+val WATCH_PATH_UNITS: usize = 512;
+
+# the directory a descriptor names, opened again for overlapped reads of its
+# changes. a handle cannot be given another mode, so it is opened by the path
+# the system has for it, which is whatever name the descriptor was reached by
+# ---
+# out: receives the handle, written only on success
+# ret: 0, or a negative native code
+fun watch_directory(fd: i32, out: *isize) i64 {
+    val named: isize = get_handle(fd);
+    var short: [WATCH_PATH_UNITS]u16;
+    var path:  *u16  = ?short[0];
+    var units: u32   = WATCH_PATH_UNITS::u32;
+    var heap:  usize = 0;
+    var got:   u32   = GetFinalPathNameByHandleW(named, path, units, 0);
+    if (got >= units) {
+        # too long for the stack: got is the units it needs, terminator included
+        heap = (got::usize + 1) * 2;
+        path = allocate(heap)::*u16;
+        if (path == nil) { ret ENOMEM; }
+        units = got + 1;
+        got   = GetFinalPathNameByHandleW(named, path, units, 0);
+    }
+    var result: i64 = 0;
+    if (got == 0) {
+        result = last_error();
+    }
+    or (got >= units) {
+        result = ENAMETOOLONG;
+    }
+    or {
+        val opened: isize = CreateFileW(path, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nil, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, 0);
+        if (opened == INVALID_HANDLE_VALUE) { result = last_error(); }
+        or                                  { @out = opened; }
+    }
+    if (heap != 0) { deallocate(path::ptr, heap); }
+    ret result;
+}
+
+# watch what a native name names against dirfd, as kind says. a file need not
+# exist, its directory must
+# ---
+# slot: receives the watch, and stays where it is until watch_drop
+# kind: WATCH_ENTRIES for a directory's names, WATCH_FILE for a file by its path
+# ret:  0, or a negative native code, which leaves the slot not added
+pub fun watch_add_native(port: *WatchPort, slot: *WatchSlot, dirfd: i32, path: *u16, kind: u32) i64 {
+    if (port == nil || slot == nil || path == nil || path[0] == 0) { ret EINVAL; }
+    if (port.event == 0)                                           { ret EBADF; }
+    var directory: i32  = -1;
+    var owned:     bool = true;
+    slot.length = 0;
+    if (kind == os_shared.WATCH_FILE) {
+        var parent:  NativeParent;
+        val located: i64 = native_parent(dirfd, path, ?parent);
+        if (located < 0) { ret located; }
+        var refused: i64 = 0;
+        if (parent.length == 0)                                                                                       { refused = EINVAL; }
+        or (parent.length > WATCH_NAME_MAX)                                                                           { refused = ENAMETOOLONG; }
+        or (parent.leaf[0] == '.'::u16 && (parent.length == 1 || (parent.length == 2 && parent.leaf[1] == '.'::u16))) { refused = EINVAL; }
+        if (refused < 0) {
+            native_parent_close(?parent);
+            ret refused;
+        }
+        var i: usize = 0;
+        for (i < parent.length) {
+            slot.name[i] = parent.leaf[i];
+            i            = i + 1;
+        }
+        slot.length = parent.length::u32;
+        directory   = parent.fd;
+        owned       = parent.owned;
+    }
+    or (kind == os_shared.WATCH_ENTRIES) {
+        val opened: i64 = open_native(dirfd, path, O_RDONLY | O_DIRECTORY, 0);
+        if (opened < 0) { ret opened; }
+        directory = opened::i32;
+    }
+    or {
+        ret EINVAL;
+    }
+    var handle: isize = INVALID_HANDLE_VALUE;
+    val again:  i64   = watch_directory(directory, ?handle);
+    if (owned)     { close(directory); }
+    if (again < 0) { ret again; }
+    slot.handle  = handle;
+    slot.kind    = kind;
+    slot.reading = false;
+    val issued: i64 = watch_issue(port, slot);
+    if (issued < 0) {
+        CloseHandle(handle);
+        slot.handle = 0;
+        ret issued;
+    }
+    slot.port = port;
+    slot.prev = nil;
+    slot.next = port.head;
+    if (port.head != nil) { port.head.prev = slot; }
+    port.head = slot;
+    ret 0;
+}
+
+# watch_add_native for a UTF-8 path, converted once
+pub fun watch_add(port: *WatchPort, slot: *WatchSlot, dirfd: i32, path: *u8, kind: u32) i64 {
+    var wide:      WIDE_PATH;
+    val converted: i64 = utf8_path(path, ?wide);
+    if (converted < 0) { ret converted; }
+    val result: i64 = watch_add_native(port, slot, dirfd, wide.data, kind);
+    wide_path_dnit(?wide);
+    ret result;
+}
+
+# end a watch, whose slot its caller may then release. notices already read
+# for it are the caller's to discard
+# ---
+# ret: 0, or EINVAL for a slot not added to port
+pub fun watch_drop(port: *WatchPort, slot: *WatchSlot) i64 {
+    if (port == nil || slot == nil || slot.port != port) { ret EINVAL; }
+    if (slot.prev != nil)                                { slot.prev.next = slot.next; }
+    or                                                   { port.head = slot.next; }
+    if (slot.next != nil)                                { slot.next.prev = slot.prev; }
+    slot.next = nil;
+    slot.prev = nil;
+    slot.port = nil;
+    watch_release(port, slot);
+    ret 0;
+}
+
+# read the notices waiting, without waiting for one
+# ---
+# out:      receives the notices
+# capacity: the notices out holds, at least one
+# ret:      the notices written, 0 when none is waiting, or a negative native code
+pub fun watch_read(port: *WatchPort, out: *os_shared.WatchNotice, capacity: usize) i64 {
+    if (port == nil || out == nil || capacity == 0) { ret EINVAL; }
+    if (port.event == 0)                            { ret EBADF; }
+    # reset before the slots are looked at, so a read that ends after its slot was passed signals again
+    ResetEvent(port.event);
+    var count: usize      = 0;
+    var slot:  *WatchSlot = port.head;
+    for (slot != nil) {
+        if (slot.reading && !watch_outstanding(slot)) {
+            if (count == capacity) {
+                # more than out holds: stay signalled for the next call
+                SetEvent(port.event);
+                brk;
+            }
+            val kind: u32 = watch_take(port, slot);
+            if (kind != 0) {
+                out[count].slot = slot::ptr;
+                out[count].kind = kind;
+                count           = count + 1;
+            }
+        }
+        slot = slot.next;
+    }
+    ret count::i64;
 }
 
 # cancel one outstanding request on resource. a request already finished is 0
@@ -6477,7 +7251,7 @@ pub fun sock_async_accept(listener: usize, accepted: usize, address: *u8, addres
     var function: ptr = nil;
     val found:    i64 = socket_extension(listener, SOCKET_EXTENSION_ACCEPT, ?function);
     if (found < 0) { ret found; }
-    val accept: fun(usize, usize, ptr, u32, u32, u32, *u32, ptr) i32 = function::usize::fun(usize, usize, ptr, u32, u32, u32, *u32, ptr) i32;
+    val accept: AcceptExFun = function::usize::AcceptExFun;
     ret async_submission(accept(listener, accepted, address::ptr, 0, 144, 144, bytes, overlapped));
 }
 
@@ -6489,7 +7263,7 @@ pub fun sock_async_connect(resource: usize, address: *u8, address_length: usize,
     var function: ptr = nil;
     val found:    i64 = socket_extension(resource, SOCKET_EXTENSION_CONNECT, ?function);
     if (found < 0) { ret found; }
-    val connect: fun(usize, *u8, i32, ptr, u32, *u32, ptr) i32 = function::usize::fun(usize, *u8, i32, ptr, u32, *u32, ptr) i32;
+    val connect: ConnectExFun = function::usize::ConnectExFun;
     ret async_submission(connect(resource, address, address_length::i32, nil, 0, bytes, overlapped));
 }
 
@@ -6531,7 +7305,7 @@ pub fun sock_async_receive_message(resource: usize, message: ptr, overlapped: pt
     var function: ptr = nil;
     val found:    i64 = socket_extension(resource, SOCKET_EXTENSION_RECEIVE_MESSAGE, ?function);
     if (found < 0) { ret found; }
-    val receive: fun(usize, ptr, *u32, ptr, ptr) i32 = function::usize::fun(usize, ptr, *u32, ptr, ptr) i32;
+    val receive: WsaRecvMsgFun = function::usize::WsaRecvMsgFun;
     ret async_submission(receive(resource, message, nil, overlapped, nil));
 }
 
@@ -6548,7 +7322,7 @@ pub fun sock_receive_message_ready(resource: usize, message: ptr, bytes: *u32) i
     var function: ptr = nil;
     val found:    i64 = socket_extension(resource, SOCKET_EXTENSION_RECEIVE_MESSAGE, ?function);
     if (found < 0) { ret found; }
-    val receive: fun(usize, ptr, *u32, ptr, ptr) i32 = function::usize::fun(usize, ptr, *u32, ptr, ptr) i32;
+    val receive: WsaRecvMsgFun = function::usize::WsaRecvMsgFun;
     if (receive(resource, message, bytes, nil, nil) == SOCKET_ERROR) { ret wsa_last_error(); }
     ret 0;
 }
@@ -6561,7 +7335,7 @@ pub fun sock_async_send_message(resource: usize, message: ptr, flags: u32, overl
     var function: ptr = nil;
     val found:    i64 = socket_extension(resource, SOCKET_EXTENSION_SEND_MESSAGE, ?function);
     if (found < 0) { ret found; }
-    val send_message: fun(usize, ptr, u32, *u32, ptr, ptr) i32 = function::usize::fun(usize, ptr, u32, *u32, ptr, ptr) i32;
+    val send_message: WsaSendMsgFun = function::usize::WsaSendMsgFun;
     ret async_submission(send_message(resource, message, flags, nil, overlapped, nil));
 }
 
@@ -7698,6 +8472,7 @@ rec FdWaitProbe {
 }
 
 #[testing]
+#[convention("platform")]
 fun fd_wait(raw: ptr) u32 {
     val probe: *FdWaitProbe = raw::*FdWaitProbe;
     atomic.store(?probe.started, 1);
@@ -7729,10 +8504,10 @@ test fd_registry__growth_preserves_handles_and_blocked_lock_addresses {
         close(fds[1]);
         ret 2;
     }
-    var probe:  FdWaitProbe  = FdWaitProbe{fd: fds[0], started: 0, observed: 0};
-    val worker: fun(ptr) u32 = fd_wait;
-    var tid:    u32          = 0;
-    val thread: isize        = CreateThread(nil, 0, worker::usize, (?probe)::ptr, 0, ?tid);
+    var probe:  FdWaitProbe     = FdWaitProbe{fd: fds[0], started: 0, observed: 0};
+    val worker: ThreadProcedure = fd_wait;
+    var tid:    u32             = 0;
+    val thread: isize           = CreateThread(nil, 0, worker::usize, (?probe)::ptr, 0, ?tid);
     if (thread == 0) {
         handle_unlock(fds[0]);
         close(fds[0]);
@@ -7928,6 +8703,7 @@ var _directory_probe_phase: i32   = 0;
 var _directory_probe_calls: usize = 0;
 
 #[testing]
+#[convention("platform")]
 fun directory_query_probe(handle: isize, event: isize, apc: ptr, context: ptr,
     status: *IO_STATUS_BLOCK, buffer: ptr, capacity: u32,
     info_class: u32, single: u8, expression: ptr, restart: u8) i32 {

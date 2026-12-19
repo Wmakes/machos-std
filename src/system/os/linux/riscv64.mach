@@ -266,6 +266,17 @@ pub fun thread_join(native: usize, reclaimable: *i64) i64 {
     ret 0;
 }
 
+# run f(arg) when the calling thread ends, for a thread std did not create
+#
+# a process no loader started has none, since std creates every thread there, so
+# it refuses. a loader-hosted one asks the backend, whose default refuses
+# ---
+# ret: 0 once armed, or ENOTSUP
+pub fun thread_exit_arm(f: os_shared.ExitRoutine, arg: ptr) i64 {
+    if (shared.thread_pointer_owned()) { ret shared.ENOTSUP; }
+    ret hosted.thread_exit_arm(f, arg);
+}
+
 # give up joining a thread thread_spawn made
 #
 # a std thread needs nothing here, as the join state the caller holds decides
@@ -443,7 +454,10 @@ fwd shared.syscall6;
 # memory
 fwd shared.allocate;
 fwd shared.deallocate;
+fwd shared.reserve;
+fwd shared.commit;
 fwd shared.reallocate;
+fwd shared.grow;
 fwd shared.heap_region_base;
 fwd shared.heap_region_extend;
 fwd shared.protect;
@@ -504,6 +518,7 @@ fwd shared.abort;
 fwd shared.terminate_child;
 fwd shared.setpgid;
 fwd shared.getpgid;
+fwd shared.getsid;
 fwd shared.terminate_group;
 fwd shared.kill_group;
 fwd shared.probe_group;
@@ -516,6 +531,7 @@ fwd shared.spawn_redirected;
 fwd shared.spawn_redirected_grouped;
 fwd shared.spawn_redirected_in;
 fwd shared.spawn_redirected_in_grouped;
+fwd shared.spawn_redirected_in_detached;
 fwd shared.getpid;
 fwd shared.pipe;
 fwd shared.ignore_sigpipe;
@@ -529,6 +545,7 @@ fwd shared.thread_priority;
 fwd shared.set_thread_priority;
 fwd shared.getcwd;
 fwd shared.getenv;
+fwd shared.executable_path;
 fwd shared.fork;
 fwd shared.vfork;
 fwd shared.exec;
@@ -628,6 +645,16 @@ fwd shared.io_queue_unwatch;
 fwd shared.io_queue_poll;
 fwd shared.io_queue_wake;
 fwd shared.io_queue_close;
+fwd shared.WatchPort;
+fwd shared.WatchSlot;
+fwd shared.watch_open;
+fwd shared.watch_close;
+fwd shared.watch_waitable;
+fwd shared.watch_attend;
+fwd shared.watch_leave;
+fwd shared.watch_add;
+fwd shared.watch_drop;
+fwd shared.watch_read;
 fwd shared.sock_set_rcvtimeo;
 
 # dns

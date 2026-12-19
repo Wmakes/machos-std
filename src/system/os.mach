@@ -50,6 +50,7 @@ use std.system.panic;
 # abstract types
 fwd Timespec:   shared.Timespec;
 fwd IoQueue:    shared.IoQueue;
+fwd Waitable:   shared.Waitable;
 fwd NativePath: shared.NativePath;
 fwd IoVector:   shared.IoVector;
 
@@ -153,7 +154,10 @@ fwd ADVISE_DONT_NEED:  shared.ADVISE_DONT_NEED;
 # memory
 fwd impl.allocate;
 fwd impl.deallocate;
+fwd impl.reserve;
+fwd impl.commit;
 fwd impl.reallocate;
+fwd impl.grow;
 
 # secret-welded storage. each primitive is one native call that keeps the
 # welded pointer shape. std.memory.secret builds wiping, retries and borrows on
@@ -740,6 +744,14 @@ fwd impl.getenv_native;
 # drive-current-directory names. it is the one capture, and
 # std.process.env.environ is its UTF-8 projection
 fwd impl.environ_native;
+# the absolute path of the running executable under getcwd's contract: the
+# length excluding the terminator, or ERANGE when it does not fit. linux reads
+# /proc/self/exe, darwin resolves _NSGetExecutablePath with realpath, windows
+# reads GetModuleFileNameW, and wasi, which names no such file, answers ENOTSUP
+fwd impl.executable_path;
+# executable_path(buf, size) in the host's native units, size counted in units,
+# so a path with no UTF-8 spelling is still reported
+fwd impl.executable_path_native;
 fwd impl.WNOHANG;
 fwd impl.wait;
 fwd impl.wait_pid;
@@ -770,6 +782,54 @@ $if (capability.HAS_IO_QUEUE) {
     fwd impl.io_queue_wait;
     fwd impl.io_queue_wake;
     fwd impl.io_queue_close;
+}
+
+# watching: notices that a directory's names or a file changed, read without
+# polling. a watcher and each of its slots are records their caller holds at a
+# fixed address, the watcher from watch_open to watch_close and a slot from
+# watch_add to watch_drop. a watcher belongs to the thread that opened it
+$if (capability.HAS_WATCH) {
+    fwd impl.WatchPort;
+    fwd impl.WatchSlot;
+    fwd shared.WatchNotice;
+    fwd shared.WATCH_ENTRIES;
+    fwd shared.WATCH_FILE;
+    fwd shared.WATCH_CHANGED;
+    fwd shared.WATCH_GONE;
+    fwd shared.WATCH_LOST;
+    fwd impl.watch_open;
+    fwd impl.watch_close;
+    fwd impl.watch_waitable;
+    fwd impl.watch_attend;
+    fwd impl.watch_leave;
+    fwd impl.watch_drop;
+    fwd impl.watch_read;
+
+    # watch what a UTF-8 path names against dir, as kind says
+    #
+    # WATCH_ENTRIES watches the names a directory holds: a notice follows a
+    # name added, removed or renamed in it, and none a write to a file in it.
+    # WATCH_FILE watches a file by its path: a notice follows a write, a status
+    # change, its removal, its replacement by another file and its appearing
+    # where none was, so the file need not exist, though its directory must.
+    # linux and darwin follow a last component that is a symbolic link to the
+    # file it names. windows watches it as its directory holds it
+    # ---
+    # port: the open watcher
+    # slot: receives the watch, and stays where it is until watch_drop
+    # dir:  a directory handle, or working_dir(), which stays open until watch_drop
+    # path: what to watch, which stays readable and unchanged until watch_drop
+    # kind: WATCH_ENTRIES or WATCH_FILE
+    # ret:  0, or a negative native code, which leaves the slot not added
+    pub fun watch_add(port: *impl.WatchPort, slot: *impl.WatchSlot, dir: usize, path: *u8, kind: u32) i64 {
+        ret impl.watch_add(port, slot, native(dir), path, kind);
+    }
+
+    # watch_add for a name in the host's native units, which reach the kernel
+    # unchanged
+    pub fun watch_add_native(port: *impl.WatchPort, slot: *impl.WatchSlot, dir: usize, name: *Unit, kind: u32) i64 {
+        ret impl.watch_add_native(port, slot, native(dir), name, kind);
+    }
 }
 
 # sockets
@@ -849,6 +909,9 @@ $if (capability.HAS_THREADS) {
     fwd impl.thread_block;
     # install block as the calling thread's; the runtime does this for the main thread
     fwd impl.thread_block_enter;
+    fwd ExitRoutine: shared.ExitRoutine;
+    # run a routine when the calling thread ends, a thread std did not create
+    fwd impl.thread_exit_arm;
 }
 
 # time
@@ -1476,6 +1539,85 @@ fun native_forms_reach(tail: *Unit, tail_length: usize, spelling: str) i32 {
     ret 0;
 }
 
+# every host: a path through an at-function is resolved against the directory
+# handle only when it is relative. an absolute one names its object without
+# the handle, as posix openat does, and on windows so do the verbatim, device
+# and root-relative forms
+test at_functions__an_absolute_path_ignores_the_directory {
+    var scratch: shared.Scratch;
+    if (impl.scratch_make(?scratch) < 0) { ret 1; }
+    fin { impl.unlink(impl.AT_FDCWD, shared.scratch_dir(?scratch), impl.AT_REMOVEDIR); }
+    var wd: usize = INVALID_HANDLE;
+    if (open(working_dir(), shared.scratch_dir(?scratch), O_RDONLY | O_DIRECTORY, 0, ?wd) < 0) { ret 2; }
+    fin { close(wd); }
+    if (make_dir(wd, "other", 0o700) < 0) { ret 3; }
+    fin { unlink(wd, "other", AT_REMOVEDIR); }
+    var other: usize = INVALID_HANDLE;
+    if (open(wd, "other", O_RDONLY | O_DIRECTORY, 0, ?other) < 0) { ret 4; }
+    fin { close(other); }
+    var created: usize = INVALID_HANDLE;
+    if (open(wd, "file", O_CREAT | O_EXCL | O_WRONLY, 0o600, ?created) < 0) { ret 5; }
+    close(created);
+    fin { unlink(wd, "file", 0); }
+    var by_dir: identities.Identity;
+    if (identity_at(wd, "file", ?by_dir) < 0) { ret 6; }
+
+    var file_full:  shared.ScratchPath;
+    var moved_full: shared.ScratchPath;
+    var made_full:  shared.ScratchPath;
+    val file:       str = shared.scratch_path(?scratch, "file", ?file_full);
+    val moved:      str = shared.scratch_path(?scratch, "moved", ?moved_full);
+    val made:       str = shared.scratch_path(?scratch, "made", ?made_full);
+    var by_path:    identities.Identity;
+    if (identity_at(other, file, ?by_path) < 0 || !identities.equal(by_path, by_dir)) { ret 7; }
+    var st: impl.stat_t;
+    if (stat_path(other, file, ?st, 0) < 0 || native_test_kind(?st) != S_IFREG) { ret 8; }
+    if (access(other, file, 0, 0) < 0)                                          { ret 9; }
+    var opened: usize = INVALID_HANDLE;
+    if (open(other, file, O_RDONLY, 0, ?opened) < 0) { ret 10; }
+    var held:     identities.Identity;
+    val observed: i64 = file_identity(opened, ?held);
+    close(opened);
+    if (observed < 0 || !identities.equal(held, by_dir))                              { ret 11; }
+    if (rename(other, file, other, moved) < 0)                                        { ret 12; }
+    if (identity_at(wd, "moved", ?by_path) < 0 || !identities.equal(by_path, by_dir)) { ret 13; }
+    if (rename(wd, "moved", other, file) < 0)                                         { ret 14; }
+    if (make_dir(other, made, 0o700) < 0)                                             { ret 15; }
+    if (stat_path(wd, "made", ?st, 0) < 0 || native_test_kind(?st) != S_IFDIR)        { ret 16; }
+    if (unlink(other, made, AT_REMOVEDIR) < 0)                                        { ret 17; }
+    if (error_kind(stat_path(wd, "made", ?st, 0)) != io_error.NOT_FOUND)              { ret 18; }
+
+    $if ($mach.build.sys == $mach.sys.windows) {
+        var units: shared.ScratchNative;
+        if (scratch_dir_native(?scratch, ?units) < 0) { ret 19; }
+        var leaf:   [5]Unit = [5]Unit{'f'::Unit, 'i'::Unit, 'l'::Unit, 'e'::Unit, 0};
+        var joined: [1100]Unit;
+        native_test_join(?units[0], ?leaf[0], ?joined[0]);
+        # the verbatim and device forms of the same drive-rooted path
+        var prefixed: [1104]Unit;
+        prefixed[0] = '\\'::Unit;
+        prefixed[1] = '\\'::Unit;
+        prefixed[3] = '\\'::Unit;
+        var at: usize = 0;
+        for (joined[at] != 0) {
+            prefixed[at + 4] = joined[at];
+            at               = at + 1;
+        }
+        prefixed[at + 4] = 0;
+        prefixed[2]      = '?'::Unit;
+        if (identity_at_native(other, ?prefixed[0], ?by_path) < 0 || !identities.equal(by_path, by_dir)) { ret 20; }
+        prefixed[2] = '.'::Unit;
+        if (identity_at_native(other, ?prefixed[0], ?by_path) < 0 || !identities.equal(by_path, by_dir)) { ret 21; }
+        # the working directory without its drive is root-relative, on the current drive
+        var cwd: [4096]Unit;
+        if (getcwd_native(?cwd[0], 4096) < 3 || cwd[1] != ':'::Unit) { ret 22; }
+        var by_dot: identities.Identity;
+        if (identity_at(working_dir(), ".", ?by_dot) < 0)                                           { ret 23; }
+        if (identity_at_native(other, ?cwd[2], ?by_path) < 0 || !identities.equal(by_path, by_dot)) { ret 24; }
+    }
+    ret 0;
+}
+
 # every host: each native form reaches what the UTF-8 spelling of a valid name
 # reaches (U+00E9 as one UTF-16 unit on windows, its two UTF-8 bytes elsewhere)
 test native_forms__a_valid_name_reaches_what_its_utf_8_spelling_names {
@@ -1508,6 +1650,38 @@ $if ($mach.build.sys == $mach.sys.windows || $mach.build.sys == $mach.sys.linux)
             tail[1] = 0xfe;
         }
         ret native_forms_reach(?tail[0], tail_length, nil);
+    }
+}
+
+# every host but wasi: the executable path is absolute in both forms, the two
+# name one file, and a capacity that leaves no room for the terminator is
+# ERANGE rather than a truncated path. a refused read leaves the buffer
+# unspecified, so each form is read again before it is used. wasi answers
+# ENOTSUP
+test executable_path__both_forms_and_no_truncation {
+    var units:  [4096]Unit;
+    val length: i64 = executable_path_native(?units[0], 4096);
+    $if ($mach.build.sys == $mach.sys.wasi) {
+        if (length != impl.ENOTSUP) { ret 1; }
+        ret 0;
+    }
+    $or {
+        if (length < 1 || units[length::usize] != 0)                         { ret 1; }
+        if (executable_path_native(?units[0], length::usize) != impl.ERANGE) { ret 2; }
+        if (executable_path_native(?units[0], 1) != impl.ERANGE)             { ret 3; }
+        if (executable_path_native(?units[0], 4096) != length)               { ret 4; }
+        var buf:   [4096]u8;
+        val bytes: i64 = executable_path(?buf[0], 4096);
+        if (bytes < 1 || buf[bytes::usize] != 0 || str_len(?buf[0]) != bytes::usize) { ret 5; }
+        if (executable_path(?buf[0], bytes::usize) != impl.ERANGE)                   { ret 6; }
+        if (executable_path(?buf[0], 0) != impl.ERANGE)                              { ret 7; }
+        if (executable_path(?buf[0], 4096) != bytes)                                 { ret 8; }
+        var by_units: identities.Identity;
+        var by_bytes: identities.Identity;
+        if (identity_at_native(working_dir(), ?units[0], ?by_units) < 0) { ret 9; }
+        if (identity_at(working_dir(), ?buf[0], ?by_bytes) < 0)          { ret 10; }
+        if (!identities.equal(by_units, by_bytes))                       { ret 11; }
+        ret 0;
     }
 }
 

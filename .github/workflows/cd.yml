@@ -11,18 +11,18 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  MACH_VERSION: 7.7.0
-
 jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
       - env:
           TAG: ${{ github.ref_name }}
         run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::tag $TAG is not on main"; exit 1; }
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("mach.toml", "rb"))["project"]["version"])')
           [ "$TAG" = "v$version" ] || { echo "::error::tag $TAG does not match mach.toml version $version"; exit 1; }
 
@@ -42,9 +42,13 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: install mach
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
+          export MACH_VERSION="$(awk -F'"' '/^\[/{p=($0=="[project]")} p&&/^mach[ \t]*=/{print $2; exit}' mach.toml)"
+          [ -n "$MACH_VERSION" ] || { echo "::error::mach.toml has no [project].mach range"; exit 1; }
           export MACH_INSTALL_DIR="$RUNNER_TEMP/mach"
-          curl -fsSL "https://raw.githubusercontent.com/briar-systems/mach/v$MACH_VERSION/dist/install.sh" | sh
+          curl -fsSL "https://raw.githubusercontent.com/briar-systems/mach/main/dist/install.sh" | sh
           echo "$MACH_INSTALL_DIR" >> "$GITHUB_PATH"
       - run: mach dep pull .
       - run: mach build . --all -p release
@@ -115,7 +119,7 @@ jobs:
           section=${section%.}
           [ -n "${section//[[:space:]]/}" ] || die "CHANGELOG.md at $tag has no $ver section"
 
-          numbers=$(git log --format=%s "$prev..$tag" | sed -n 's/^Merge pull request #\([0-9][0-9]*\) .*/\1/p' | sort -un)
+          numbers=$(git log --format=%s "$prev..$tag" | sed -n 's/.* (#\([0-9][0-9]*\))$/\1/p' | sort -un)
           [ -n "$numbers" ] || die "no pull requests merged in $prev..$tag"
 
           # each merged pull request: when it opened and the issues it names as closed
@@ -197,3 +201,22 @@ jobs:
           case "$TAG" in *-*) flags+=(--prerelease) ;; esac
           gh release create "$TAG" dist/* "${flags[@]}"
           gh release edit "$TAG" --draft=false
+      # a published release asks mach-bench and the site to rerun
+      - uses: actions/create-github-app-token@v3
+        if: ${{ !contains(github.ref_name, '-') }}
+        id: app
+        with:
+          app-id: ${{ vars.BRIAR_CI_APP_ID }}
+          private-key: ${{ secrets.BRIAR_CI_APP_KEY }}
+          owner: briar-systems
+          repositories: mach-bench,mach-site
+      - name: dispatch mach-bench and the site
+        if: ${{ !contains(github.ref_name, '-') }}
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          failed=
+          for repo in mach-bench mach-site; do
+            gh api --method POST "repos/briar-systems/$repo/actions/workflows/cd.yml/dispatches" -f ref=main || failed="$failed $repo"
+          done
+          [ -z "$failed" ] || { echo "::error::could not dispatch$failed"; exit 1; }

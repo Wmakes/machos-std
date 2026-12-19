@@ -12,9 +12,8 @@ Source: [`src/chrono/duration.mach`](../../../src/chrono/duration.mach)
 | :--- | :--- | :--- |
 | [`Duration`](#duration) | `def` | elapsed time in nanoseconds |
 
-| On `Duration` | |
+| Functions | |
 | :--- | :--- |
-| [`NANOSECOND`](#duration), [`MICROSECOND`](#duration), [`MILLISECOND`](#duration), [`SECOND`](#duration), [`MINUTE`](#duration), [`HOUR`](#duration) | |
 | [`duration_nsec`](#duration_nsec) | return the duration as nanoseconds |
 | [`duration_usec`](#duration_usec) | return the duration as microseconds |
 | [`duration_msec`](#duration_msec) | return the duration as milliseconds |
@@ -23,10 +22,24 @@ Source: [`src/chrono/duration.mach`](../../../src/chrono/duration.mach)
 | [`duration_hour`](#duration_hour) | return the duration as whole hours |
 | [`duration_abs`](#duration_abs) | return the absolute value of d |
 | [`format_duration`](#format_duration) | render d as a compact ASCII human-readable string into buf |
+| [`format_duration_figures`](#format_duration_figures) | render d to three significant figures in the unit that fits it into buf |
 
 ---
 
-## Duration
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `NANOSECOND` | `Duration` | `1` |  |
+| `MICROSECOND` | `Duration` | `1000` |  |
+| `MILLISECOND` | `Duration` | `1000000` |  |
+| `SECOND` | `Duration` | `1000000000` |  |
+| `MINUTE` | `Duration` | `60 * SECOND` |  |
+| `HOUR` | `Duration` | `60 * MINUTE` |  |
+
+## Types
+
+### Duration
 
 ```mach
 pub def Duration: i64
@@ -34,14 +47,7 @@ pub def Duration: i64
 
 elapsed time in nanoseconds
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `NANOSECOND` | `1` |  |
-| `MICROSECOND` | `1000` |  |
-| `MILLISECOND` | `1000000` |  |
-| `SECOND` | `1000000000` |  |
-| `MINUTE` | `60 * SECOND` |  |
-| `HOUR` | `60 * MINUTE` |  |
+## Functions
 
 ### duration_nsec
 
@@ -141,6 +147,21 @@ pub fun format_duration(d: Duration, buf: *u8, cap: usize) str
 ```
 
 render d as a compact ASCII human-readable string into buf
+
+| Parameter | |
+| :--- | :--- |
+| `d` | duration to render |
+| `buf` | caller-provided byte buffer |
+| `cap` | capacity of buf in bytes |
+| **returns** | buf as a null-terminated str, or nil if cap is insufficient |
+
+### format_duration_figures
+
+```mach
+pub fun format_duration_figures(d: Duration, buf: *u8, cap: usize) str
+```
+
+render d to three significant figures in the unit that fits it into buf
 
 | Parameter | |
 | :--- | :--- |

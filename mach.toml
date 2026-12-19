@@ -1,7 +1,7 @@
 [project]
 id = "std"
-version = "10.5.0"
-mach = "^7.7"
+version = "10.21.1"
+mach = "^8.19.1"
 src = "src"
 work = "out/{target.name}/{profile.name}"
 
@@ -125,6 +125,24 @@ arch = ["*"]
 abi = ["*"]
 export = true
 
+[link.shell32]
+source = "system"
+include = "referenced"
+name = "shell32.dll"
+sys = ["windows"]
+arch = ["*"]
+abi = ["*"]
+export = true
+
+[link.ole32]
+source = "system"
+include = "referenced"
+name = "ole32.dll"
+sys = ["windows"]
+arch = ["*"]
+abi = ["*"]
+export = true
+
 [link.synch]
 source = "system"
 include = "referenced"
@@ -142,7 +160,7 @@ export = true
 entry = "lib/libstd.mach"
 out = "{project.work}/lib/std"
 targets = ["*"]
-link = ["kernel32", "ws2_32", "bcrypt", "advapi32", "synch", "libsystem"]
+link = ["kernel32", "ws2_32", "bcrypt", "advapi32", "synch", "shell32", "ole32", "libsystem"]
 need = []
 
 # test-only: the modules the library does not reach, run with `mach test . -a tests`
@@ -151,7 +169,7 @@ kind = "static"
 entry = "lib/tests.mach"
 out = "{project.work}/lib/tests"
 targets = ["*"]
-link = ["kernel32", "ws2_32", "bcrypt", "advapi32", "synch", "libsystem"]
+link = ["kernel32", "ws2_32", "bcrypt", "advapi32", "synch", "shell32", "ole32", "libsystem"]
 need = []
 
 # MachOS's native backend; tests are cross-built and run by the OS harness.

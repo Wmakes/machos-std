@@ -17,6 +17,7 @@ fwd std.types.path;
 
 fwd std.collections.slice;
 fwd std.collections.vector;
+fwd std.collections.sized_vector;
 fwd std.collections.map;
 fwd std.collections.natural;
 fwd std.collections.sort;
@@ -32,6 +33,8 @@ fwd std.allocator.fixed;
 # `heap` is taken by the binary heap in collections
 fwd allocator_heap: std.allocator.heap;
 fwd std.allocator.page;
+# `stack` is taken by the stack bounds in runtime
+fwd allocator_stack: std.allocator.stack;
 fwd std.allocator.testing;
 fwd std.memory;
 fwd memory_table:   std.memory.table;
@@ -58,6 +61,10 @@ $if (capability.HAS_THREADS) {
     fwd fs_transaction: std.filesystem.transaction;
 }
 
+$if (capability.HAS_WATCH) {
+    fwd fs_watch: std.filesystem.watch;
+}
+
 # keep the import-attribution census reachable from dependency test runs
 use os_tests: std.system.os.tests;
 
@@ -67,6 +74,7 @@ fwd std.math.bits;
 fwd std.math.bignum;
 fwd std.math.bignum.nat;
 fwd std.math.ieee;
+fwd std.math.ieee.scale;
 
 fwd std.simd.select;
 fwd std.simd.reduce;
@@ -75,6 +83,7 @@ fwd std.simd.saturate;
 fwd std.simd.gather;
 fwd std.simd.matmul;
 fwd std.simd.floats;
+fwd std.simd.unit;
 
 fwd std.format;
 fwd std.derive;

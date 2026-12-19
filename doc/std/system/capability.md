@@ -39,6 +39,7 @@ groups:
   sockets   stream, datagram and local sockets
   process   spawn, wait, process id, environment
   cpu       the processor's instruction-set extensions, for run-time dispatch
+  watch     notices that a directory's names or a file changed, without polling
 
 each target selects one row of group bits below, so a new target, a new wasi
 preview or a new group is one row or one bit. a target that is not listed provides nothing,
@@ -46,17 +47,6 @@ so a module gated on a group refuses it rather than resolving against an OS
 layer it does not have.
 
 Source: [`src/system/capability.mach`](../../../src/system/capability.mach)
-
-| Constants | |
-| :--- | :--- |
-| [`HOSTED`](#constants) | std.system.os resolves on this target: its core group is present |
-| [`HAS_PAGES`](#constants), [`HAS_CLOCK`](#constants), [`HAS_ENTROPY`](#constants), [`HAS_THREADS`](#constants), [`HAS_FILES`](#constants), [`HAS_IO_QUEUE`](#constants), [`HAS_SOCKETS`](#constants), [`HAS_PROCESS`](#constants) | |
-| [`REUSE_PORT_BALANCES`](#constants) | SO_REUSEPORT spreads a port's connections and datagrams across the sockets bound to it |
-| [`HAS_FILE_MODES`](#constants) | the files group's stat reports permission bits and set_mode changes them |
-| [`HAS_TERMINAL`](#constants) | the target has terminal control: whether a descriptor is a terminal, raw mode and single-key polls |
-| [`HAS_CPU_FEATURES`](#constants) | std.system.os fills std.system.cpu.features.Features on this target |
-
----
 
 ## Constants
 
@@ -75,4 +65,5 @@ Source: [`src/system/capability.mach`](../../../src/system/capability.mach)
 | `HAS_FILE_MODES` | `bool` | `HAS_FILES && $mach.build.sys != $mach.sys.wasi` | the files group's stat reports permission bits and set_mode changes them |
 | `HAS_TERMINAL` | `bool` | `HAS_FILES && $mach.build.sys != $mach.sys.wasi` | the target has terminal control: whether a descriptor is a terminal, raw mode and single-key polls |
 | `HAS_CPU_FEATURES` | `bool` | `(GROUPS & CPU) != 0` | std.system.os fills std.system.cpu.features.Features on this target |
+| `HAS_WATCH` | `bool` | `(GROUPS & WATCH) != 0` | std.system.os tells a watcher that a directory's names or a file changed |
 

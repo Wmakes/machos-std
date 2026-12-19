@@ -27,8 +27,38 @@ pub rec IoVector {
     length: usize;
 }
 
+# a native object a wait can watch beside others: a descriptor polled for reading on posix, a
+# handle a wait is signalled through on windows
+# ---
+# native: the descriptor or the handle
+pub rec Waitable {
+    native: usize;
+}
+
+# what a watch looks at: the names a directory holds, or a file by its path
+pub val WATCH_ENTRIES: u32 = 1;
+pub val WATCH_FILE:    u32 = 2;
+
+# what a notice says: the watch's subject may differ from what was last read
+# of it, the watch ended because what held it left, or the host dropped
+# notices and every watch of the watcher may have changed
+pub val WATCH_CHANGED: u32 = 1;
+pub val WATCH_GONE:    u32 = 2;
+pub val WATCH_LOST:    u32 = 3;
+
+# one notice a watcher read
+# ---
+# slot: the slot the notice is for, nil for WATCH_LOST
+# kind: WATCH_CHANGED, WATCH_GONE or WATCH_LOST
+pub rec WatchNotice {
+    slot: ptr;
+    kind: u32;
+}
+
 # native wait queue state owned by the portable completion runtime
 # ---
+# handle:       the epoll or kqueue descriptor, or the completion port, which is also a
+#               Waitable ready while the queue holds anything its wait would take
 # wake_pending: 1 from the first wake request until a poll harvests the posted
 #               wake, so later requests in that window post nothing
 #
@@ -91,6 +121,11 @@ pub rec ThreadBlock {
     stack_low:  usize;
     stack_high: usize;
 }
+
+# a routine run on a thread as it ends, given the value it was armed with. the
+# system or a C backend calls it, so it takes the platform's convention
+#[convention("platform")]
+pub def ExitRoutine: fun(ptr);
 
 # the name is borrowed until the next cursor operation, including eof or failure
 # ---

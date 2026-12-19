@@ -11,20 +11,24 @@
 # to render an integer's low byte as a character.
 #
 # a hole may carry a spec after `:`, a leading `<` to left-align (pad on the
-# right), `x`/`X` for lower/upper hex, `b` for binary, `c` for a low-byte char, a
+# right) or `>` to right-align, `x`/`X` for lower/upper hex, `b` for binary, `c` for a low-byte char, a
 # decimal minimum width, and a leading `0` to zero-pad rather than space-pad (e.g.
 # `{:x}`, `{:b}`, `{:c}`, `{:5}`, `{:<5}`, `{:08x}`). hex and binary render a
 # signed integer's two's-complement pattern, at 64 bits for widths up to 64 and
 # at its own width for i128, i256 and i512. width pads on the left (right-align)
-# by default. `{{` and `}}`
-# emit literal braces. a hole/argument count mismatch is an error in either
-# direction, and an argument of a type with no rendering is a compile error.
+# by default, so `{:>5}` and `{:5}` render alike. `{{` and `}}`
+# emit literal braces. a hole that does not parse, or a lone `}`, is written out
+# as its own text and the format goes on past it, a malformed hole taking its
+# argument with it, and the call reports the first one as a syntax error. a
+# hole/argument count mismatch is an error in either direction, and an argument
+# of a type with no rendering is a compile error.
 #
-# every float width writes three ways, each one algorithm over the
+# every float width writes four ways, each one algorithm over the
 # std.math.ieee rows: shortest round-trip decimal (write_f64, write_f32,
-# write_f16), canonical C99 hex (write_*_hex) and C's `%.Ng` to a fixed number of
-# significant digits (write_*_g), with write_float, write_float_hex and
-# write_float_g taking any row's bit pattern.
+# write_f16), canonical C99 hex (write_*_hex), C's `%.Ng` to a fixed number of
+# significant digits (write_*_g) and C's `%.Nf` to a fixed number of digits after
+# the point (write_*_f), with write_float, write_float_hex, write_float_g and
+# write_float_f taking any row's bit pattern.
 #
 # the write_* primitives report the writer's own outcome, a WriteError whose
 # payload is the prefix this call persisted before the failure. vformat, format
@@ -50,24 +54,31 @@ use io_error: std.io.error;
 use std.io.writer;
 use std.io.writer.WriteError;
 use std.math.bignum.nat;
+use std.math.bits;
 use std.math.ieee;
+use std.math.ieee.scale;
 use std.memory;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
 use std.types.char.char;
 use std.types.error.err;
+#[testing]
+use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
 #[testing]
 use std.types.string.str_equals;
 use std.types.string.str_len;
+#[testing]
+use std.types.string.str_region_equals;
 
 # every way a format can fail beyond the writer's own outcome
 # ---
 # syntax:     the format string is malformed; payload is the byte offset of
-#             the offending brace or spec
+#             the first offending brace or spec. the malformed text was
+#             written literally and formatting went on past it
 # few_holes:  more arguments than holes; payload is the offset where the scan
 #             ended with an argument still unrendered
 # many_holes: more holes than arguments; payload is the offset of the hole
@@ -89,6 +100,7 @@ fun capacity_exhausted(accepted: usize) WriteError {
 }
 
 # adapt writer.write_all's outcome to format's byte-count result
+#[inline("always")]
 fun write_full(w: *writer.Writer, buf: *u8, len: usize) res[usize, WriteError] {
     val err_write_all: err[WriteError] = writer.write_all(w, buf, len);
     if (sel err_write_all.err) { ret res[usize, WriteError].err{err_write_all.err}; }
@@ -166,7 +178,7 @@ pub val DECIMAL_MAX: usize = 20;
 # ret: bytes written, the digits starting at dst
 pub fun put_u64(dst: *u8, n: u64) usize {
     var buf: [DECIMAL_MAX]u8;
-    val i:   usize = put_digits(?buf[0], DECIMAL_MAX, n, 10, false, 1);
+    val i:   usize = put_digits(10, ?buf[0], DECIMAL_MAX, n, false, 1);
     memory.raw_copy(dst::ptr, (?buf[i])::ptr, DECIMAL_MAX - i);
     ret DECIMAL_MAX - i;
 }
@@ -193,51 +205,117 @@ pub fun put_i64(dst: *u8, n: i64) usize {
 # ret:   bytes written, or the writer's failure with the persisted prefix
 pub fun write_hex_u64(w: *writer.Writer, n: u64, upper: bool) res[usize, WriteError] {
     var buf: [16]u8;
-    val i:   usize = put_digits(?buf[0], 16, n, 16, upper, 1);
+    val i:   usize = put_digits(16, ?buf[0], 16, n, upper, 1);
     ret write_full(w, ?buf[i], 16 - i);
 }
 
-# render v in radix backward into buf, ending just before index at
-# ---
-# the digits are zero-filled to at least min; buf must hold them all.
-# ret: the index of the first digit
-fun put_digits(buf: *u8, at: usize, v: u64, radix: u64, upper: bool, min: usize) usize {
-    var a: u8 = 'a';
-    if (upper) { a = 'A'; }
+# "00" through "99", the two digits of each value below 100
+val DIGIT_PAIRS: [200]u8 = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 
+val DIGITS_LOWER: [16]u8 = "0123456789abcdef";
+val DIGITS_UPPER: [16]u8 = "0123456789ABCDEF";
+
+# render v in a constant radix backward into buf, ending just before index at
+# ---
+# the digits are zero-filled to at least min, and at least one is written;
+# buf must hold them all. decimal goes two digits per division.
+# $radix: 10, 16 or 2
+# ret:    the index of the first digit
+fun put_digits($radix: u64, buf: *u8, at: usize, v: u64, upper: bool, min: usize) usize {
+    $if (radix == 10) {
+        ret put_decimal(buf, at, v, min);
+    }
+    $or {
+        var i:   usize = at;
+        var x:   u64   = v;
+        var set: *u8   = ?DIGITS_LOWER[0];
+        if (upper) { set = ?DIGITS_UPPER[0]; }
+        for {
+            i      = i - 1;
+            buf[i] = set[x % radix];
+            x      = x / radix;
+            if (x == 0) { brk; }
+        }
+        for (at - i < min) {
+            i      = i - 1;
+            buf[i] = '0';
+        }
+        ret i;
+    }
+}
+
+# put_digits in decimal, inline where a hot caller writes digits in place
+#[inline("always")]
+fun put_decimal(buf: *u8, at: usize, v: u64, min: usize) usize {
     var i: usize = at;
     var x: u64   = v;
-    for (x > 0 || at - i < min) {
-        val d: u8 = (x % radix)::u8;
-        x = x / radix;
-        i = i - 1;
-        if (d < 10) { buf[i] = d + '0'; }
-        or          { buf[i] = (d - 10) + a; }
+    for (x >= 100) {
+        val r: u64 = (x % 100) * 2;
+        x          = x / 100;
+        i          = i - 2;
+        buf[i]     = DIGIT_PAIRS[r];
+        buf[i + 1] = DIGIT_PAIRS[r + 1];
+    }
+    if (x >= 10) {
+        i          = i - 2;
+        buf[i]     = DIGIT_PAIRS[x * 2];
+        buf[i + 1] = DIGIT_PAIRS[x * 2 + 1];
+    }
+    or {
+        i      = i - 1;
+        buf[i] = x::u8 + '0';
+    }
+    for (at - i < min) {
+        i      = i - 1;
+        buf[i] = '0';
     }
     ret i;
 }
 
+# put_digits for a radix known only at run time, one of 10, 16 and 2
+fun put_digits_in(buf: *u8, at: usize, v: u64, radix: u64, upper: bool, min: usize) usize {
+    if (radix == 10) { ret put_digits(10, buf, at, v, upper, min); }
+    if (radix == 16) { ret put_digits(16, buf, at, v, upper, min); }
+    ret put_digits(2, buf, at, v, upper, min);
+}
+
+# the widest power of ten a u64 holds, and its digits
+val DECIMAL_CHUNK:  u64   = 10000000000000000000;
+val DECIMAL_DIGITS: usize = 19;
+
 # render an unsigned v in radix backward into buf, ending just before index at
 # ---
 # while v exceeds a u64 its low digits are peeled off in the widest chunk a u64
-# holds, so a value that fits a u64 costs no wide division.
+# holds, a power of ten divided out or a power of two shifted out, so a value
+# that fits a u64 costs no wide division.
 # ret: the index of the first digit
 fun put_digits_wide[T](buf: *u8, at: usize, v: T, radix: u64, upper: bool) usize {
-    val top:   u64   = 0xFFFFFFFFFFFFFFFF;
-    var chunk: u64   = radix;
-    var width: usize = 1;
-    for (chunk <= top / radix) {
-        chunk = chunk * radix;
-        width = width + 1;
+    val top: T     = 0xFFFFFFFFFFFFFFFF;
+    var i:   usize = at;
+    var x:   T     = v;
+    if (radix == 10) {
+        for (x > top) {
+            i = put_digits(10, buf, i, (x % DECIMAL_CHUNK::T)::u64, upper, DECIMAL_DIGITS);
+            x = x / DECIMAL_CHUNK::T;
+        }
+        ret put_digits(10, buf, i, x::u64, upper, 1);
     }
+    # 15 hex digits or 63 binary digits a chunk, both a whole number of bits
+    var bits: u64 = 63;
+    if (radix == 16) { bits = 60; }
+    val mask: T     = (1::T << bits::T) - 1::T;
+    val each: usize = (bits / log2_of(radix))::usize;
+    for (x > top) {
+        i = put_digits_in(buf, i, (x & mask)::u64, radix, upper, each);
+        x = x >> bits::T;
+    }
+    ret put_digits_in(buf, i, x::u64, radix, upper, 1);
+}
 
-    var i: usize = at;
-    var x: T     = v;
-    for (x > top::T) {
-        i = put_digits(buf, i, (x % chunk::T)::u64, radix, upper, width);
-        x = x / chunk::T;
-    }
-    ret put_digits(buf, i, x::u64, radix, upper, 1);
+# the bits one digit of a power-of-two radix takes
+fun log2_of(radix: u64) u64 {
+    if (radix == 16) { ret 4; }
+    ret 1;
 }
 
 # write a pointer as 0x followed by hex digits
@@ -257,13 +335,9 @@ pub fun write_ptr(w: *writer.Writer, p: ptr) res[usize, WriteError] {
 
 # number of significant bits in v (0 when v == 0)
 fun bitlen_u128(v: u128) i64 {
-    var n: i64  = 0;
-    var x: u128 = v;
-    for (x > 0) {
-        n = n + 1;
-        x = x >> 1;
-    }
-    ret n;
+    val hi: u64 = (v >> 64)::u64;
+    if (hi != 0) { ret 128 - bits.clz(hi)::i64; }
+    ret 64 - bits.clz(v::u64)::i64;
 }
 
 # exact digit state of v = f * 2^e (f != 0) in format fmt
@@ -498,7 +572,7 @@ pub def F128WriteWork: [WRITE_BIGNUMS * ieee.F128_LIMBS]u32;
 # write_float_g work storage for each row, a u32 array a caller declares and
 # passes as ?work[0]: the row's WriteWork and the words of its digits and line
 # (two of the row's significant digits and LINE_SLACK bytes), the length
-# write_float_g_work gives. it also serves write_float
+# write_float_g_work gives. it also serves write_float and write_float_f
 pub def F16WriteGWork:  [WRITE_BIGNUMS * ieee.F16_LIMBS + (2 * ieee.F16_SIG_DIGITS + LINE_SLACK + 3) / 4]u32;
 pub def F32WriteGWork:  [WRITE_BIGNUMS * ieee.F32_LIMBS + (2 * ieee.F32_SIG_DIGITS + LINE_SLACK + 3) / 4]u32;
 pub def F64WriteGWork:  [WRITE_BIGNUMS * ieee.F64_LIMBS + (2 * ieee.F64_SIG_DIGITS + LINE_SLACK + 3) / 4]u32;
@@ -568,70 +642,215 @@ fun f16_bits(n: f16) u128 {
     ret bits::u128;
 }
 
+# the digit values of d into dig, most significant first
+# ret: the count, 0 for d == 0
+fun spread(d: u64, dig: *u8) usize {
+    var n: usize = 0;
+    var v: u64   = d;
+    for (v > 0) {
+        n = n + 1;
+        v = v / 10;
+    }
+    v = d;
+    var i: usize = n;
+    for (i > 0) {
+        i      = i - 1;
+        dig[i] = (v % 10)::u8;
+        v      = v / 10;
+    }
+    ret n;
+}
+
 # bytes a shortest line can take: a u128 pattern has at most 39 shortest digits
 val SHORTEST_LINE: usize = 96;
 
-# lay out the shortest form of a pattern in l, its digits found in work
-fun put_shortest(l: *Line, fmt: ieee.Format, bits: u128, work: *u32) {
+# lay out the shortest form of a pattern in l, work used only if the scaled path is undecided
+# ret: whether laid out, false when undecided and work is nil
+fun put_shortest(l: *Line, fmt: ieee.Format, bits: u128, work: *u32) bool {
+    if (scale.covers(fmt) && put_scaled(l, fmt, bits::u64)) { ret true; }
     val p: ieee.Fields = ieee.fields(fmt, bits);
     if (p.field == ieee.exp_field_max(fmt)) {
         if (p.frac != 0) {
             put_text(l, "nan");
-            ret;
+            ret true;
         }
         if (p.neg) { put(l, '-'); }
         put_text(l, "inf");
-        ret;
+        ret true;
     }
-    if (p.neg) { put(l, '-'); }
     if (p.field == 0 && p.frac == 0) {
+        if (p.neg) { put(l, '-'); }
         put(l, '0');
-        ret;
+        ret true;
     }
 
+    # the exact digits, for a row the scaled path does not cover or a pattern it left undecided
     var f: u128;
     var e: i64;
     ieee.value(fmt, p, ?f, ?e);
+    if (work == nil) { ret false; }
     var dig:    [48]u8;
     var nd:     usize = 0;
     var decExp: i64   = 0;
     shortest_digits(fmt, f, e, ?dig[0], ?nd, ?decExp, work);
+    var k: usize = 0;
+    for (k < nd) {
+        dig[k] = dig[k] + '0';
+        k      = k + 1;
+    }
+    lay_out(l, p.neg, ?dig[0], nd, decExp);
+    ret true;
+}
 
+# the shortest form of a pattern of a row scale.covers, split in one word, or
+# false to leave a pattern the scaled path cannot decide to put_shortest
+fun put_scaled(l: *Line, fmt: ieee.Format, bits: u64) bool {
+    val mb:    u64  = fmt.mant_bits::u64;
+    val top:   u64  = (1::u64 << fmt.exp_bits::u64) - 1;
+    val neg:   bool = ((bits >> (mb + fmt.exp_bits::u64)) & 1) != 0;
+    val field: u64  = (bits >> mb) & top;
+    val frac:  u64  = bits & ((1::u64 << mb) - 1);
+    if (field == top || (field == 0 && frac == 0)) { ret false; }
+
+    var sig: u64 = frac;
+    var lsb: i64 = ieee.min_lsb(fmt);
+    if (field != 0) {
+        sig = frac | (1::u64 << mb);
+        lsb = lsb + field::i64 - 1;
+    }
+    ret put_decided(l, fmt, neg, sig, lsb);
+}
+
+# the shortest form of a binary64 pattern, the fields split at constant widths,
+# through put_shortest for what the scaled path leaves
+fun put_f64_line(l: *Line, bits: u64) {
+    val field: u64 = (bits >> 52) & 0x7FF;
+    val frac:  u64 = bits & 0xFFFFFFFFFFFFF;
+    if (field != 0x7FF && (field | frac) != 0) {
+        var sig: u64 = frac;
+        var lsb: i64 = -1074;
+        if (field != 0) {
+            sig = frac | 0x10000000000000;
+            lsb = field::i64 - 1075;
+        }
+        if (put_decided(l, ieee.F64, (bits >> 63) != 0, sig, lsb)) { ret; }
+    }
+    put_shortest_row[F64WriteWork](l, ieee.F64, bits::u128);
+}
+
+# lay out the scaled path's shortest digits of sig * 2^lsb, sig != 0, or false when undecided
+#[inline("always")]
+fun put_decided(l: *Line, fmt: ieee.Format, neg: bool, sig: u64, lsb: i64) bool {
+    var r: scale.Decimal;
+    if (!scale.shortest(fmt, sig::u128, lsb, ?r)) { ret false; }
+    val nd: usize = scale.digits(r.d);
+    lay_out_word(l, neg, r.d, nd, nd::i64 + r.p);
+    ret true;
+}
+
+# lay_out for the nd digits of d, each written in place
+fun lay_out_word(l: *Line, neg: bool, d: u64, nd: usize, decExp: i64) {
+    val o: *u8   = l.buf;
+    var n: usize = l.n;
+    if (neg) {
+        o[n] = '-';
+        n    = n + 1;
+    }
     if (decExp > 17 || decExp < -3) {
-        put(l, dig[0] + '0');
+        # the digits one place on, then the first moved before the point
+        put_decimal(o, n + 1 + nd, d, 1);
+        o[n] = o[n + 1];
+        n    = n + 1;
         if (nd > 1) {
-            put(l, '.');
-            var i: usize = 1;
-            for (i < nd) {
-                put(l, dig[i] + '0');
-                i = i + 1;
-            }
+            o[n] = '.';
+            n    = n + nd;
         }
-        put(l, 'e');
+        o[n] = 'e';
+        l.n  = n + 1;
         put_exp(l, decExp - 1, 1, false);
+        ret;
     }
-    or (decExp <= 0) {
-        put_text(l, "0.");
-        var z: i64 = 0 - decExp;
-        for (z > 0) {
-            put(l, '0');
-            z = z - 1;
-        }
-        var i: usize = 0;
-        for (i < nd) {
-            put(l, dig[i] + '0');
-            i = i + 1;
-        }
+    if (decExp <= 0) {
+        o[n]     = '0';
+        o[n + 1] = '.';
+        n        = fill_zeros(o, n + 2, (0 - decExp)::usize) + nd;
+        put_decimal(o, n, d, 1);
+        l.n = n;
+        ret;
     }
-    or {
-        var i: usize = 0;
-        for (i < nd || i < decExp::usize) {
-            if (i == decExp::usize) { put(l, '.'); }
-            if (i < nd)             { put(l, dig[i] + '0'); }
-            or                      { put(l, '0'); }
-            i = i + 1;
-        }
+    val whole: usize = decExp::usize;
+    if (whole >= nd) {
+        put_decimal(o, n + nd, d, 1);
+        l.n = fill_zeros(o, n + nd, whole - nd);
+        ret;
     }
+    val frac: usize = nd - whole;
+    val ten:  u64   = scale.POW10_U64[frac];
+    put_decimal(o, n + whole, d / ten, 1);
+    o[n + whole] = '.';
+    l.n          = n + nd + 1;
+    put_decimal(o, l.n, d % ten, frac);
+}
+
+# lay out nd digits at ds, with the point decExp digits in, plain from -3 to 17
+# and in exponent notation past it
+fun lay_out(l: *Line, neg: bool, ds: *u8, nd: usize, decExp: i64) {
+    val o: *u8   = l.buf;
+    var n: usize = l.n;
+    if (neg) {
+        o[n] = '-';
+        n    = n + 1;
+    }
+    if (decExp > 17 || decExp < -3) {
+        o[n] = ds[0];
+        n    = n + 1;
+        if (nd > 1) {
+            o[n] = '.';
+            n    = copy_run(o, n + 1, ?ds[1], nd - 1);
+        }
+        o[n] = 'e';
+        l.n  = n + 1;
+        put_exp(l, decExp - 1, 1, false);
+        ret;
+    }
+    if (decExp <= 0) {
+        o[n]     = '0';
+        o[n + 1] = '.';
+        n        = fill_zeros(o, n + 2, (0 - decExp)::usize);
+        l.n      = copy_run(o, n, ds, nd);
+        ret;
+    }
+    val whole: usize = decExp::usize;
+    if (whole >= nd) {
+        n   = copy_run(o, n, ds, nd);
+        l.n = fill_zeros(o, n, whole - nd);
+        ret;
+    }
+    n    = copy_run(o, n, ds, whole);
+    o[n] = '.';
+    l.n  = copy_run(o, n + 1, ?ds[whole], nd - whole);
+}
+
+# copy count bytes of src into o at n, returning the end
+#[inline("always")]
+fun copy_run(o: *u8, n: usize, src: *u8, count: usize) usize {
+    var i: usize = 0;
+    for (i < count) {
+        o[n + i] = src[i];
+        i        = i + 1;
+    }
+    ret n + count;
+}
+
+# count '0' bytes into o at n, returning the end
+#[inline("always")]
+fun fill_zeros(o: *u8, n: usize, count: usize) usize {
+    var i: usize = 0;
+    for (i < count) {
+        o[n + i] = '0';
+        i        = i + 1;
+    }
+    ret n + count;
 }
 
 # put_shortest in stack storage of type W, a u32 array, released before the
@@ -640,6 +859,11 @@ fun put_shortest(l: *Line, fmt: ieee.Format, bits: u128, work: *u32) {
 fun put_shortest_in[W](l: *Line, fmt: ieee.Format, bits: u128) {
     var work: W;
     put_shortest(l, fmt, bits, (?work)::*u32);
+}
+
+# put_shortest for a row, declaring exact storage of type W only when needed
+fun put_shortest_row[W](l: *Line, fmt: ieee.Format, bits: u128) {
+    if (!put_shortest(l, fmt, bits, nil)) { put_shortest_in[W](l, fmt, bits); }
 }
 
 # write a float of any ieee.Format row in shortest round-trippable decimal
@@ -667,10 +891,8 @@ pub fun write_float(w: *writer.Writer, fmt: ieee.Format, bits: u128, work: *u32)
 # n:   value to format
 # ret: bytes written, or the writer's failure with the persisted prefix
 pub fun write_f64(w: *writer.Writer, n: f64) res[usize, WriteError] {
-    var out: [SHORTEST_LINE]u8;
-    var l:   Line = Line{buf: ?out[0], n: 0};
-    put_shortest_in[F64WriteWork](?l, ieee.F64, f64_bits(n));
-    ret write_bytes(w, ?out[0], l.n);
+    var out: [FLOAT_MAX]u8;
+    ret write_bytes(w, ?out[0], put_f64(?out[0], n));
 }
 
 # write a 32-bit float in shortest round-trippable decimal
@@ -681,10 +903,39 @@ pub fun write_f64(w: *writer.Writer, n: f64) res[usize, WriteError] {
 # n:   value to format
 # ret: bytes written, or the writer's failure with the persisted prefix
 pub fun write_f32(w: *writer.Writer, n: f32) res[usize, WriteError] {
-    var out: [SHORTEST_LINE]u8;
-    var l:   Line = Line{buf: ?out[0], n: 0};
-    put_shortest_in[F32WriteWork](?l, ieee.F32, f32_bits(n));
-    ret write_bytes(w, ?out[0], l.n);
+    var out: [FLOAT_MAX]u8;
+    ret write_bytes(w, ?out[0], put_f32(?out[0], n));
+}
+
+# the most bytes put_f64 or put_f32 writes, as in `-2.2250738585072014e-308`
+pub val FLOAT_MAX: usize = 24;
+
+# write a 64-bit float in shortest round-trippable decimal into storage
+#
+# the bytes write_f64 writes. writes exactly the bytes it returns, so FLOAT_MAX
+# bytes hold any value.
+# ---
+# dst: storage for the text
+# n:   value to format
+# ret: bytes written, starting at dst
+pub fun put_f64(dst: *u8, n: f64) usize {
+    var l: Line = Line{buf: dst, n: 0};
+    put_f64_line(?l, n:~u64);
+    ret l.n;
+}
+
+# write a 32-bit float in shortest round-trippable decimal into storage
+#
+# the bytes write_f32 writes, shortest at f32's own precision. writes exactly
+# the bytes it returns, so FLOAT_MAX bytes hold any value.
+# ---
+# dst: storage for the text
+# n:   value to format
+# ret: bytes written, starting at dst
+pub fun put_f32(dst: *u8, n: f32) usize {
+    var l: Line = Line{buf: dst, n: 0};
+    put_shortest_row[F32WriteWork](?l, ieee.F32, f32_bits(n));
+    ret l.n;
 }
 
 # write a 16-bit float in shortest round-trippable decimal
@@ -695,7 +946,7 @@ pub fun write_f32(w: *writer.Writer, n: f32) res[usize, WriteError] {
 pub fun write_f16(w: *writer.Writer, n: f16) res[usize, WriteError] {
     var out: [SHORTEST_LINE]u8;
     var l:   Line = Line{buf: ?out[0], n: 0};
-    put_shortest_in[F16WriteWork](?l, ieee.F16, f16_bits(n));
+    put_shortest_row[F16WriteWork](?l, ieee.F16, f16_bits(n));
     ret write_bytes(w, ?out[0], l.n);
 }
 
@@ -785,6 +1036,11 @@ pub fun write_f16_hex(w: *writer.Writer, n: f16) res[usize, WriteError] {
     ret write_float_hex(w, ieee.F16, f16_bits(n));
 }
 
+# whether the scaled path finds n significant digits of a row
+fun g_scaled(fmt: ieee.Format, n: usize) bool {
+    ret scale.covers(fmt) && n <= scale.FIXED_MAX::usize;
+}
+
 # lay out a pattern to precision significant digits in l, as write_float_g
 #
 # dig holds ieee.max_sig_digits(fmt) digits, l the line of them with LINE_SLACK
@@ -812,7 +1068,12 @@ fun put_fixed(l: *Line, dig: *u8, fmt: ieee.Format, bits: u128, precision: usize
     var f: u128;
     var e: i64;
     ieee.value(fmt, p, ?f, ?e);
-    val k:  i64   = fixed_digits(fmt, f, e, n, dig, work);
+    var k: i64 = 0;
+    if (g_scaled(fmt, n)) {
+        val r: scale.Decimal = scale.fixed(f, e, n::i64);
+        k = spread(r.d, dig)::i64 + r.p;
+    }
+    or { k = fixed_digits(fmt, f, e, n, dig, work); }
     val x:  i64   = k - 1;
     var nd: usize = n;
     for (nd > 1 && dig[nd - 1] == 0) {
@@ -883,6 +1144,23 @@ pub fun write_float_g(w: *writer.Writer, fmt: ieee.Format, bits: u128, precision
     ret write_bytes(w, l.buf, l.n);
 }
 
+# write_float_g in stack storage of type W, a u32 array sized for the row
+#[inline("never")]
+fun write_float_g_in[W](w: *writer.Writer, fmt: ieee.Format, bits: u128, precision: usize) res[usize, WriteError] {
+    var work: W;
+    ret write_float_g(w, fmt, bits, precision, (?work)::*u32);
+}
+
+# write_float_g for a row, declaring exact storage of type W only when needed
+fun write_float_g_row[W](w: *writer.Writer, fmt: ieee.Format, bits: u128, precision: usize) res[usize, WriteError] {
+    if (!g_scaled(fmt, precision)) { ret write_float_g_in[W](w, fmt, bits, precision); }
+    var dig: [24]u8;
+    var out: [SHORTEST_LINE]u8;
+    var l:   Line = Line{buf: ?out[0], n: 0};
+    put_fixed(?l, ?dig[0], fmt, bits, precision, nil);
+    ret write_bytes(w, ?out[0], l.n);
+}
+
 # write a 64-bit float to `precision` significant digits, as write_float_g
 # ---
 # w:         target writer
@@ -890,8 +1168,7 @@ pub fun write_float_g(w: *writer.Writer, fmt: ieee.Format, bits: u128, precision
 # precision: significant digits
 # ret:       bytes written, or the writer's failure with the persisted prefix
 pub fun write_f64_g(w: *writer.Writer, n: f64, precision: usize) res[usize, WriteError] {
-    var work: F64WriteGWork;
-    ret write_float_g(w, ieee.F64, f64_bits(n), precision, ?work[0]);
+    ret write_float_g_row[F64WriteGWork](w, ieee.F64, f64_bits(n), precision);
 }
 
 # write a 32-bit float to `precision` significant digits, as write_float_g
@@ -901,8 +1178,7 @@ pub fun write_f64_g(w: *writer.Writer, n: f64, precision: usize) res[usize, Writ
 # precision: significant digits
 # ret:       bytes written, or the writer's failure with the persisted prefix
 pub fun write_f32_g(w: *writer.Writer, n: f32, precision: usize) res[usize, WriteError] {
-    var work: F32WriteGWork;
-    ret write_float_g(w, ieee.F32, f32_bits(n), precision, ?work[0]);
+    ret write_float_g_row[F32WriteGWork](w, ieee.F32, f32_bits(n), precision);
 }
 
 # write a 16-bit float to `precision` significant digits, as write_float_g
@@ -912,8 +1188,197 @@ pub fun write_f32_g(w: *writer.Writer, n: f32, precision: usize) res[usize, Writ
 # precision: significant digits
 # ret:       bytes written, or the writer's failure with the persisted prefix
 pub fun write_f16_g(w: *writer.Writer, n: f16, precision: usize) res[usize, WriteError] {
-    var work: F16WriteGWork;
-    ret write_float_g(w, ieee.F16, f16_bits(n), precision, ?work[0]);
+    ret write_float_g_row[F16WriteGWork](w, ieee.F16, f16_bits(n), precision);
+}
+
+# the exact digits of round(f * 2^e * 10^places), the first @out_nd in buf and the rest zero
+# ret: the count of digits, 0 when the value rounds to zero
+fun decimal_digits(fmt: ieee.Format, f: u128, e: i64, places: usize, buf: *u8, out_nd: *usize, work: *u32) i64 {
+    var g: Digits = digits_over(work, ieee.bignum_limbs(fmt));
+    var k: i64    = digit_state(fmt, f, e, ?g.R, ?g.S, ?g.Mp, ?g.Mm, ?g.tmp);
+    val n: i64    = k + places::i64;
+    @out_nd = 0;
+    if (n < 0) { ret 0; }
+    if (n == 0) {
+        # v = R/S * 10^-places with R/S below 1: one unit past half, ties to even zero
+        nat.shl(?g.R, 1);
+        if (nat.cmp(?g.R, ?g.S) <= 0) { ret 0; }
+        buf[0]  = 1;
+        @out_nd = 1;
+        ret 1;
+    }
+    # every digit past max_sig_digits is zero, so the remainder there is too
+    var nd:  usize = n::usize;
+    val cap: usize = ieee.max_sig_digits(fmt)::usize;
+    if (nd > cap) { nd = cap; }
+    var i: usize = 0;
+    for (i < nd) {
+        buf[i] = next_digit(?g.R, ?g.S);
+        i      = i + 1;
+    }
+    nat.shl(?g.R, 1);
+    val c: i64 = nat.cmp(?g.R, ?g.S);
+    if (c > 0 || (c == 0 && (buf[nd - 1] & 1) == 1)) { round_up(buf, nd, ?k); }
+    @out_nd = nd;
+    ret k + places::i64;
+}
+
+# append digits [from, to) of a run whose first nd are dig's text and the rest zeros
+fun emit_run(o: *Out, dig: *u8, nd: usize, from: usize, to: usize) err[WriteError] {
+    var mid: usize = to;
+    if (mid > nd)   { mid = nd; }
+    if (mid < from) { mid = from; }
+    val err_put: err[WriteError] = out_put(o, ?dig[from], mid - from);
+    if (sel err_put.err) { ret err_put; }
+    ret emit_pad(o, '0', to - mid);
+}
+
+# the scaled digits of round(|v| * 10^places) for a finite pattern, as text in dig
+# ret: whether decided, always for a zero
+fun decimals_scaled(fmt: ieee.Format, p: ieee.Fields, places: usize, dig: *u8, out_nd: *usize, out_total: *usize) bool {
+    @out_nd    = 0;
+    @out_total = 0;
+    if (p.field == 0 && p.frac == 0) { ret true; }
+    if (!scale.covers(fmt))          { ret false; }
+    var f: u128;
+    var e: i64;
+    ieee.value(fmt, p, ?f, ?e);
+    var r: scale.Decimal;
+    if (!scale.decimals(f, e, places, ?r)) { ret false; }
+    val nd: usize = spread(r.d, dig);
+    var i:  usize = 0;
+    for (i < nd) {
+        dig[i] = dig[i] + '0';
+        i      = i + 1;
+    }
+    @out_nd    = nd;
+    @out_total = nd;
+    ret true;
+}
+
+# the exact digits of round(|v| * 10^places) for a finite nonzero pattern, as decimals_scaled
+fun decimals_exact(fmt: ieee.Format, p: ieee.Fields, places: usize, dig: *u8, out_nd: *usize, out_total: *usize, work: *u32) {
+    var f: u128;
+    var e: i64;
+    ieee.value(fmt, p, ?f, ?e);
+    var nd: usize = 0;
+    @out_total = decimal_digits(fmt, f, e, places, dig, ?nd, work)::usize;
+    var i: usize = 0;
+    for (i < nd) {
+        dig[i] = dig[i] + '0';
+        i      = i + 1;
+    }
+    @out_nd = nd;
+}
+
+# append a pattern to places decimals from its rounded digits, the first nd in dig
+fun emit_decimals(o: *Out, fmt: ieee.Format, p: ieee.Fields, places: usize, dig: *u8, nd: usize, total: usize) err[WriteError] {
+    if (p.neg) {
+        val err_sign: err[WriteError] = out_put(o, "-", 1);
+        if (sel err_sign.err) { ret err_sign; }
+    }
+    if (p.field == ieee.exp_field_max(fmt)) {
+        if (p.frac == 0) { ret out_put(o, "inf", 3); }
+        ret out_put(o, "nan", 3);
+    }
+    if (total <= places) {
+        val err_zero: err[WriteError] = out_put(o, "0", 1);
+        if (sel err_zero.err) { ret err_zero; }
+        if (places == 0)      { ret err[WriteError].ok{}; }
+        val err_point: err[WriteError] = out_put(o, ".", 1);
+        if (sel err_point.err) { ret err_point; }
+        val err_lead: err[WriteError] = emit_pad(o, '0', places - total);
+        if (sel err_lead.err) { ret err_lead; }
+        ret emit_run(o, dig, nd, 0, total);
+    }
+    val whole:     usize           = total - places;
+    val err_whole: err[WriteError] = emit_run(o, dig, nd, 0, whole);
+    if (sel err_whole.err) { ret err_whole; }
+    if (places == 0)       { ret err[WriteError].ok{}; }
+    val err_point: err[WriteError] = out_put(o, ".", 1);
+    if (sel err_point.err) { ret err_point; }
+    ret emit_run(o, dig, nd, whole, total);
+}
+
+# hand an emitted line to its writer
+fun emitted(o: *Out, done: err[WriteError]) res[usize, WriteError] {
+    if (sel done.err) { ret res[usize, WriteError].err{done.err}; }
+    val err_flush: err[WriteError] = out_flush(o);
+    if (sel err_flush.err) { ret res[usize, WriteError].err{err_flush.err}; }
+    ret res[usize, WriteError].ok{o.sent};
+}
+
+# write a float of any ieee.Format row as C's `%.Nf`, rounded half to even at `places` decimals
+# ---
+# w:      target writer
+# fmt:    the pattern's format
+# bits:   the pattern in the low end
+# places: digits after the point
+# work:   storage the digits are found in, a row's WriteGWork type
+#         (F64WriteGWork for ieee.F64) or write_float_g_work(fmt) u32 words
+# ret:    bytes written, or the writer's failure with the persisted prefix
+pub fun write_float_f(w: *writer.Writer, fmt: ieee.Format, bits: u128, places: usize, work: *u32) res[usize, WriteError] {
+    val p:     ieee.Fields = ieee.fields(fmt, bits);
+    val dig:   *u8         = (?work[write_float_work(fmt)])::*u8;
+    var nd:    usize       = 0;
+    var total: usize       = 0;
+    if (p.field != ieee.exp_field_max(fmt) && !decimals_scaled(fmt, p, places, dig, ?nd, ?total)) {
+        decimals_exact(fmt, p, places, dig, ?nd, ?total, work);
+    }
+    var o: Out;
+    out_open(?o, w);
+    ret emitted(?o, emit_decimals(?o, fmt, p, places, dig, nd, total));
+}
+
+# write_float_f in stack storage of type W, a u32 array sized for the row
+#[inline("never")]
+fun write_float_f_in[W](w: *writer.Writer, fmt: ieee.Format, bits: u128, places: usize) res[usize, WriteError] {
+    var work: W;
+    ret write_float_f(w, fmt, bits, places, (?work)::*u32);
+}
+
+# write_float_f for a row, declaring exact storage of type W only when needed
+fun write_float_f_row[W](w: *writer.Writer, fmt: ieee.Format, bits: u128, places: usize) res[usize, WriteError] {
+    val p:     ieee.Fields = ieee.fields(fmt, bits);
+    var dig:   [24]u8;
+    var nd:    usize       = 0;
+    var total: usize       = 0;
+    if (p.field != ieee.exp_field_max(fmt) && !decimals_scaled(fmt, p, places, ?dig[0], ?nd, ?total)) {
+        ret write_float_f_in[W](w, fmt, bits, places);
+    }
+    var o: Out;
+    out_open(?o, w);
+    ret emitted(?o, emit_decimals(?o, fmt, p, places, ?dig[0], nd, total));
+}
+
+# write a 64-bit float to `places` digits after the point, as write_float_f
+# ---
+# w:      target writer
+# n:      value to format
+# places: digits after the point
+# ret:    bytes written, or the writer's failure with the persisted prefix
+pub fun write_f64_f(w: *writer.Writer, n: f64, places: usize) res[usize, WriteError] {
+    ret write_float_f_row[F64WriteGWork](w, ieee.F64, f64_bits(n), places);
+}
+
+# write a 32-bit float to `places` digits after the point, as write_float_f
+# ---
+# w:      target writer
+# n:      value to format
+# places: digits after the point
+# ret:    bytes written, or the writer's failure with the persisted prefix
+pub fun write_f32_f(w: *writer.Writer, n: f32, places: usize) res[usize, WriteError] {
+    ret write_float_f_row[F32WriteGWork](w, ieee.F32, f32_bits(n), places);
+}
+
+# write a 16-bit float to `places` digits after the point, as write_float_f
+# ---
+# w:      target writer
+# n:      value to format
+# places: digits after the point
+# ret:    bytes written, or the writer's failure with the persisted prefix
+pub fun write_f16_f(w: *writer.Writer, n: f16, places: usize) res[usize, WriteError] {
+    ret write_float_f_row[F16WriteGWork](w, ieee.F16, f16_bits(n), places);
 }
 
 # a parsed `{...}` hole spec
@@ -937,7 +1402,7 @@ fun plain_spec() Spec {
     ret Spec{left: false, radix: 10, upper: false, chr: false, zero: false, width: 0};
 }
 
-# a fixed-capacity buffer writer used to size a field before padding
+# a fixed-capacity buffer writer, sprint's filling pass
 rec Span {
     buf: *u8;
     len: usize;
@@ -957,92 +1422,225 @@ fun span_write(ctx: ptr, p: *u8, len: usize) res[usize, WriteError] {
     ret res[usize, WriteError].ok{len};
 }
 
-# parse a `{...}` hole, advancing *ip past the closing brace
+# the span's unfilled capacity
+fun span_lend(ctx: ptr) writer.Window {
+    val s: *Span = ctx::*Span;
+    if (s.len >= s.cap) { ret writer.Window{}; }
+    ret writer.Window{buf: ?s.buf[s.len], len: s.cap - s.len};
+}
+
+fun span_commit(ctx: ptr, n: usize) {
+    val s: *Span = ctx::*Span;
+    s.len = s.len + n;
+}
+
+# parse a `{...}` hole into sp, advancing *ip past the closing brace
 # ---
-# precondition: fmt[*ip] == '{' opening a real hole (callers handle `{{`).
-# grammar:      '{' [ ':' [ '<' ] [ '0' ] [ width ] [ 'x' | 'X' | 'b' | 'c' ] ] '}'
+# precondition: fmt[*ip] == '{' opening a real hole (callers handle `{{`), and
+#               sp is the plain spec.
+# grammar:      '{' [ ':' [ '<' | '>' ] [ '0' ] [ width ] [ 'x' | 'X' | 'b' | 'c' ] ] '}'
 # ip:           in/out format cursor
-# ret:          the parsed spec, or syntax at the offending byte
-fun parse_spec(fmt: str, ip: *usize) res[Spec, FormatError] {
-    var i:  usize = @ip + 1;
-    var sp: Spec  = plain_spec();
+# sp:           the spec, filled in
+# ret:          ok, or the offset of the offending byte
+fun parse_spec(fmt: str, ip: *usize, sp: *Spec) err[usize] {
+    var i: usize = @ip + 1;
+    var c: u8    = fmt[i];
 
-    if (fmt[i] == '}') {
+    if (c == '}') {
         @ip = i + 1;
-        ret res[Spec, FormatError].ok{sp};
+        ret err[usize].ok{};
     }
-    if (fmt[i] != ':') {
-        ret res[Spec, FormatError].err{FormatError.syntax{i}};
-    }
+    if (c != ':') { ret err[usize].err{i}; }
     i = i + 1;
+    c = fmt[i];
 
-    if (fmt[i] == '<') {
+    if (c == '<') {
         sp.left = true;
         i       = i + 1;
+        c       = fmt[i];
+    }
+    or (c == '>') {
+        i = i + 1;
+        c = fmt[i];
     }
 
-    if (fmt[i] == '0') {
+    if (c == '0') {
         sp.zero = true;
         i       = i + 1;
+        c       = fmt[i];
     }
-    for (fmt[i] >= '0' && fmt[i] <= '9') {
-        sp.width = sp.width * 10 + (fmt[i] - '0')::usize;
-        i        = i + 1;
+    var width: usize = 0;
+    for (c >= '0' && c <= '9') {
+        width = width * 10 + (c - '0')::usize;
+        i     = i + 1;
+        c     = fmt[i];
     }
+    sp.width = width;
 
-    if (fmt[i] == 'x') {
+    if (c == 'x') {
         sp.radix = 16;
         i        = i + 1;
+        c        = fmt[i];
     }
-    or (fmt[i] == 'X') {
+    or (c == 'X') {
         sp.radix = 16;
         sp.upper = true;
         i        = i + 1;
+        c        = fmt[i];
     }
-    or (fmt[i] == 'b') {
+    or (c == 'b') {
         sp.radix = 2;
         i        = i + 1;
+        c        = fmt[i];
     }
-    or (fmt[i] == 'c') {
+    or (c == 'c') {
         sp.chr = true;
         i      = i + 1;
+        c      = fmt[i];
     }
 
-    if (fmt[i] != '}') {
-        ret res[Spec, FormatError].err{FormatError.syntax{i}};
-    }
+    if (c != '}') { ret err[usize].err{i}; }
     @ip = i + 1;
-    ret res[Spec, FormatError].ok{sp};
+    ret err[usize].ok{};
 }
 
-# widest padding run handed to the writer in one call
-val PAD_CHUNK: usize = 32;
+# bytes a format stages before handing them to its writer in one call
+val STAGE: usize = 64;
 
-# write n copies of byte b to w, a chunk of fill per call rather than a byte
-fun emit_pad(w: *writer.Writer, b: u8, n: usize) res[usize, WriteError] {
-    if (n == 0) { ret res[usize, WriteError].ok{0}; }
+# a format's output, written into its writer's lent space or staged in front of it
+#
+# the pieces of a format (literal runs, padding, fields) land at dst. when the
+# writer lends free space, dst is that space and a flush commits it, so the
+# pieces copy straight into the writer's buffer. otherwise dst is buf, which
+# reaches the writer a buffer at a time, so a line costs one write rather than
+# one per piece. a piece with no room goes through the writer's own write.
+# ---
+# w:    the writer
+# sent: bytes the writer has taken
+# dst:  where the next piece goes: the lent window or buf
+# room: bytes dst holds
+# len:  bytes placed at dst and not yet committed or written
+# lent: dst is the writer's lent window
+# buf:  the staging storage
+rec Out {
+    w:    *writer.Writer;
+    sent: usize;
+    dst:  *u8;
+    room: usize;
+    len:  usize;
+    lent: bool;
+    buf:  [STAGE]u8;
+}
 
-    var fill: [PAD_CHUNK]u8;
-    var size: usize = n;
-    if (size > PAD_CHUNK) { size = PAD_CHUNK; }
-    var i: usize = 0;
-    for (i < size) {
-        fill[i] = b;
-        i       = i + 1;
+# point o at the writer's lent space, or at its own stage when it lends none
+# ---
+# called with nothing placed, and with o at its final address
+#[inline("always")]
+fun out_window(o: *Out) {
+    val win: writer.Window = writer.lend(o.w);
+    if (win.len > 0) {
+        o.dst  = win.buf;
+        o.room = win.len;
+        o.lent = true;
+        ret;
     }
+    o.dst  = ?o.buf[0];
+    o.room = STAGE;
+    o.lent = false;
+}
+
+# start o over w in place
+fun out_open(o: *Out, w: *writer.Writer) {
+    o.w    = w;
+    o.sent = 0;
+    o.len  = 0;
+    out_window(o);
+}
+
+# hand the placed bytes to the writer: commit them when lent, write them otherwise
+# ---
+# ret: the writer's failure, its prefix counting every byte persisted
+#[inline("always")]
+fun out_flush(o: *Out) err[WriteError] {
+    if (o.lent) {
+        writer.commit(o.w, o.len);
+        o.dst  = ?o.dst[o.len];
+        o.room = o.room - o.len;
+        o.sent = o.sent + o.len;
+        o.len  = 0;
+        ret err[WriteError].ok{};
+    }
+    ret out_write(o);
+}
+
+# out_flush for staged bytes, which reach the writer through its write
+fun out_write(o: *Out) err[WriteError] {
+    if (o.len == 0) { ret err[WriteError].ok{}; }
+    val err_write_all: err[WriteError] = writer.write_all(o.w, o.dst, o.len);
+    if (sel err_write_all.err) { ret err[WriteError].err{writer.advance(err_write_all.err, o.sent)}; }
+    o.sent = o.sent + o.len;
+    o.len  = 0;
+    ret err[WriteError].ok{};
+}
+
+# append n bytes from p to the format's output
+# ---
+# ret: the writer's failure, its prefix counting every byte persisted
+#[vectorize("never")]
+fun out_put(o: *Out, p: *u8, n: usize) err[WriteError] {
+    if (n > o.room - o.len) { ret out_put_long(o, p, n); }
+    # a short piece, the common one, copies faster by bytes than through a call
+    val at: *u8   = ?o.dst[o.len];
+    var i:  usize = 0;
+    for (i < n) {
+        at[i] = p[i];
+        i     = i + 1;
+    }
+    o.len = o.len + n;
+    ret err[WriteError].ok{};
+}
+
+# out_put for a piece with no room: the placed bytes are handed over, and the
+# piece lands in a fresh window or stage, or goes through the writer's write
+fun out_put_long(o: *Out, p: *u8, n: usize) err[WriteError] {
+    val err_flushed: err[WriteError] = out_flush(o);
+    if (sel err_flushed.err) { ret err_flushed; }
+    out_window(o);
+    if (n <= o.room && (o.lent || n < STAGE)) {
+        memory.raw_copy(o.dst::ptr, p::ptr, n);
+        o.len = n;
+        ret err[WriteError].ok{};
+    }
+    val err_write_all: err[WriteError] = writer.write_all(o.w, p, n);
+    if (sel err_write_all.err) { ret err[WriteError].err{writer.advance(err_write_all.err, o.sent)}; }
+    o.sent = o.sent + n;
+    # the write may have flushed, grown or moved the writer's storage
+    out_window(o);
+    ret err[WriteError].ok{};
+}
+
+# padding runs come straight from read-only data
+val PAD_CHUNK: usize  = 32;
+val SPACES:    [32]u8 = "                                ";
+val ZEROS:     [32]u8 = "00000000000000000000000000000000";
+
+# append n copies of b, a ' ' or a '0', a chunk of fill at a time
+fun emit_pad(o: *Out, b: u8, n: usize) err[WriteError] {
+    var fill: *u8 = ?SPACES[0];
+    if (b == '0') { fill = ?ZEROS[0]; }
 
     var done: usize = 0;
     for (done < n) {
         var chunk: usize = n - done;
-        if (chunk > size) { chunk = size; }
-        val res_write_full: res[usize, WriteError] = write_full(w, ?fill[0], chunk);
-        if (sel res_write_full.err) { ret res[usize, WriteError].err{writer.advance(res_write_full.err, done)}; }
+        if (chunk > PAD_CHUNK) { chunk = PAD_CHUNK; }
+        val err_put: err[WriteError] = out_put(o, fill, chunk);
+        if (sel err_put.err) { ret err_put; }
         done = done + chunk;
     }
-    ret res[usize, WriteError].ok{n};
+    ret err[WriteError].ok{};
 }
 
-# write a rendered field with width padding per spec
+# append a rendered field with width padding per spec
 # ---
 # right-aligned by default. under the zero flag the first lead bytes (a sign,
 # a 0x prefix) stay ahead of '0' padding, and a field that takes no zero fill
@@ -1051,19 +1649,21 @@ fun emit_pad(w: *writer.Writer, b: u8, n: usize) res[usize, WriteError] {
 # would corrupt the value).
 # lead: bytes of buf kept ahead of '0' padding
 # zero: whether the field takes '0' padding under the zero flag
-# ret:  total bytes written (>= len), or the writer's failure with the prefix
-fun emit_field(w: *writer.Writer, buf: *u8, len: usize, lead: usize, zero: bool, sp: *Spec) res[usize, WriteError] {
-    if (sp.width <= len) {
-        ret write_bytes(w, buf, len);
-    }
+# ret:  the writer's failure, its prefix counting every byte persisted
+#[inline("always")]
+fun emit_field(o: *Out, buf: *u8, len: usize, lead: usize, zero: bool, sp: *Spec) err[WriteError] {
+    if (sp.width <= len) { ret out_put(o, buf, len); }
+    ret emit_padded(o, buf, len, lead, zero, sp);
+}
+
+# emit_field for a field narrower than its width
+fun emit_padded(o: *Out, buf: *u8, len: usize, lead: usize, zero: bool, sp: *Spec) err[WriteError] {
     val pad: usize = sp.width - len;
 
     if (sp.left) {
-        val res_write_bytes: res[usize, WriteError] = write_bytes(w, buf, len);
-        if (sel res_write_bytes.err) { ret res_write_bytes; }
-        val res_emit_pad: res[usize, WriteError] = emit_pad(w, ' ', pad);
-        if (sel res_emit_pad.err) { ret res[usize, WriteError].err{writer.advance(res_emit_pad.err, len)}; }
-        ret res[usize, WriteError].ok{sp.width};
+        val err_put: err[WriteError] = out_put(o, buf, len);
+        if (sel err_put.err) { ret err_put; }
+        ret emit_pad(o, ' ', pad);
     }
 
     var fill: u8    = ' ';
@@ -1072,184 +1672,214 @@ fun emit_field(w: *writer.Writer, buf: *u8, len: usize, lead: usize, zero: bool,
         fill = '0';
         head = lead;
     }
-    if (head > 0) {
-        val res_head_written: res[usize, WriteError] = write_bytes(w, buf, head);
-        if (sel res_head_written.err) { ret res_head_written; }
-    }
-    val res_emit_pad: res[usize, WriteError] = emit_pad(w, fill, pad);
-    if (sel res_emit_pad.err) { ret res[usize, WriteError].err{writer.advance(res_emit_pad.err, head)}; }
-    val res_write_bytes: res[usize, WriteError] = write_bytes(w, (buf::usize + head)::*u8, len - head);
-    if (sel res_write_bytes.err) { ret res[usize, WriteError].err{writer.advance(res_write_bytes.err, head + pad)}; }
-    ret res[usize, WriteError].ok{sp.width};
+    val err_head: err[WriteError] = out_put(o, buf, head);
+    if (sel err_head.err) { ret err_head; }
+    val err_pad: err[WriteError] = emit_pad(o, fill, pad);
+    if (sel err_pad.err) { ret err_pad; }
+    ret out_put(o, (buf::usize + head)::*u8, len - head);
 }
 
-# write literal text up to the next hole, honoring `{{`/`}}`
+# append the literal text from sc.at up to the next hole-open `{`
 # ---
-# advances *ip and adds written bytes to *tp. each maximal run of literal
-# bytes reaches the writer in one call; a brace escape ends a run on its first
-# byte, so `{{` costs no extra write.
+# advances sc.at to the `{` (or the terminator). a `{{`/`}}` escape appends one
+# brace in the same run as the text before it. a lone `}` is appended as it
+# stands and noted as malformed.
 # ret: ok{true} stopped at a hole-open `{`; ok{false} reached end of string;
-#      syntax on an unmatched `}`, or write with the prefix (*tp included)
-fun emit_literal(w: *writer.Writer, fmt: str, ip: *usize, tp: *usize) res[bool, FormatError] {
-    var i: usize = @ip;
+#      write with the persisted prefix
+#[inline("always")]
+fun emit_literal(sc: *Scan) res[bool, FormatError] {
+    val fmt: str   = sc.fmt;
+    var i:   usize = sc.at;
     for {
+        # the run is staged as it is scanned, so a short one costs one pass
         val start: usize = i;
-        for (fmt[i] != 0 && fmt[i] != '{' && fmt[i] != '}') { i = i + 1; }
+        val o:     *Out  = ?sc.o;
+        val dst:   *u8   = o.dst;
+        val room:  usize = o.room;
+        var len:   usize = o.len;
+        var c:     u8    = fmt[i];
+        for (c != 0 && c != '{' && c != '}' && len < room) {
+            dst[len] = c;
+            len      = len + 1;
+            i        = i + 1;
+            c        = fmt[i];
+        }
+        o.len = len;
+        # a run that fills the room goes on through out_put from where placing stopped
+        val staged: usize = i;
+        for (c != 0 && c != '{' && c != '}') {
+            i = i + 1;
+            c = fmt[i];
+        }
 
-        var run:    usize = i - start;
-        var escape: bool  = false;
-        if (fmt[i] != 0 && fmt[i + 1] == fmt[i]) {
-            run    = run + 1;
-            escape = true;
+        var run:  usize = i - staged;
+        var skip: usize = 0;
+        if (c != 0 && fmt[i + 1] == c) {
+            run  = run + 1;
+            skip = 2;
+        }
+        or (c == '}') {
+            note_malformed(sc, i);
+            run  = run + 1;
+            skip = 1;
         }
 
         if (run > 0) {
-            val res_write_full: res[usize, WriteError] = write_full(w, ?fmt[start], run);
-            if (sel res_write_full.err) {
-                @ip = start;
-                ret res[bool, FormatError].err{FormatError.write{writer.advance(res_write_full.err, @tp)}};
+            val err_put: err[WriteError] = out_put(o, ?fmt[staged], run);
+            if (sel err_put.err) {
+                sc.at = start;
+                ret res[bool, FormatError].err{FormatError.write{err_put.err}};
             }
-            @tp = @tp + res_write_full.ok;
         }
 
-        if (escape) {
-            i = i + 2;
+        if (skip > 0) {
+            i = i + skip;
             cnt;
         }
 
-        @ip = i;
-        if (fmt[i] == 0)   { ret res[bool, FormatError].ok{false}; }
-        if (fmt[i] == '{') { ret res[bool, FormatError].ok{true}; }
-        ret res[bool, FormatError].err{FormatError.syntax{i}};
+        sc.at = i;
+        ret res[bool, FormatError].ok{c == '{'};
     }
 }
 
-# widest rendered integer: 128 binary digits, or a sign and 39 decimal digits
-val INT_FIELD: usize = 128;
+# the field a u64 renders into per radix: a sign and 20 decimal digits, 16 hex
+# digits or 64 binary ones
+val DECIMAL_FIELD: usize = 24;
+val HEX_FIELD:     usize = 16;
+val BINARY_FIELD:  usize = 64;
 
-# format an integer per spec with width padding
+# format a u64 per spec in a constant radix with width padding
+#
+# the digits go back to front into a buffer sized for the radix, and a width
+# the buffer holds is padded there too, so the field is one write.
 # ---
-# v is the value's bit pattern at its width, or its magnitude when neg. the
-# pattern renders in hex or binary, the magnitude in decimal behind a '-', and
-# {:c} renders the low byte as a char.
-fun fmt_int(w: *writer.Writer, v: u128, neg: bool, sp: *Spec) res[usize, WriteError] {
-    var buf:  [INT_FIELD]u8;
-    var i:    usize = INT_FIELD;
+# $radix: 10, 16 or 2
+# $cap:   the field buffer's size, at least the widest rendering
+# v:      the value's bit pattern, or its magnitude when neg
+# neg:    render a '-' ahead of the digits (decimal only)
+#[inline("always")]
+fun fmt_word($radix: u64, $cap: usize, o: *Out, v: u64, neg: bool, sp: *Spec) err[WriteError] {
+    var buf:  [cap]u8;
     var lead: usize = 0;
-    if (sp.chr) {
+    if (neg) { lead = 1; }
+
+    # zero padding sits between the sign and the digits
+    var min: usize = 1;
+    if (sp.zero && !sp.left && sp.width <= cap && sp.width > lead + 1) { min = sp.width - lead; }
+
+    var i: usize = put_digits(radix, ?buf[0], cap, v, sp.upper, min);
+    if (neg) {
         i      = i - 1;
-        buf[i] = v::u8;
+        buf[i] = '-';
     }
-    or {
-        i = put_digits_wide[u128](?buf[0], i, v, sp.radix, sp.upper);
-        if (neg) {
+    if (!sp.left && sp.width <= cap) {
+        for (cap - i < sp.width) {
             i      = i - 1;
-            buf[i] = '-';
-            lead   = 1;
+            buf[i] = ' ';
         }
     }
-    ret emit_field(w, ?buf[i], INT_FIELD - i, lead, true, sp);
+    ret emit_field(o, ?buf[i], cap - i, lead, true, sp);
+}
+
+# format an integer up to 64 bits per spec
+# ---
+# v:   the value's bit pattern, or its magnitude when neg
+# neg: the value is negative and renders in decimal behind a '-'
+fun fmt_u64(o: *Out, v: u64, neg: bool, sp: *Spec) err[WriteError] {
+    if (sp.chr) {
+        val c: u8 = v::u8;
+        ret emit_field(o, ?c, 1, 0, true, sp);
+    }
+    if (sp.radix == 10) { ret fmt_word(10, DECIMAL_FIELD, o, v, neg, sp); }
+    if (sp.radix == 16) { ret fmt_word(16, HEX_FIELD, o, v, false, sp); }
+    ret fmt_word(2, BINARY_FIELD, o, v, false, sp);
 }
 
 # format a signed integer up to 64 bits: decimal, or the two's-complement
 # pattern of its 64-bit widening in hex and binary
-fun fmt_i64(w: *writer.Writer, v: i64, sp: *Spec) res[usize, WriteError] {
+fun fmt_i64(o: *Out, v: i64, sp: *Spec) err[WriteError] {
     if (v < 0 && sp.radix == 10 && !sp.chr) {
-        ret fmt_int(w, (~(v::u64) + 1)::u128, true, sp);
+        ret fmt_u64(o, ~(v::u64) + 1, true, sp);
     }
-    ret fmt_int(w, v::u64::u128, false, sp);
+    ret fmt_u64(o, v::u64, false, sp);
 }
 
-# format a signed 128-bit integer: decimal, or its two's-complement pattern in
-# hex and binary
-fun fmt_i128(w: *writer.Writer, v: i128, sp: *Spec) res[usize, WriteError] {
-    if (v < 0 && sp.radix == 10 && !sp.chr) {
-        ret fmt_int(w, ~(v::u128) + 1, true, sp);
-    }
-    ret fmt_int(w, v::u128, false, sp);
-}
-
-# widest rendered wide integer: 512 binary digits, or a sign and 155 decimal digits
-val WIDE_FIELD: usize = 512;
-
-# format an integer wider than 128 bits per spec with width padding, as fmt_int
+# format an integer of 128 bits or more per spec with width padding
 #
 # a signed one renders its magnitude behind a '-' in decimal and its pattern at
-# its own width in hex and binary
+# its own width in hex and binary.
 # ---
+# buf:    the field, one byte per bit of T, which holds the binary rendering
+#         and a sign with every decimal digit too
 # v:      the value as an unsigned integer of its width
 # signed: whether the top bit is a sign
-fun fmt_wide[T](w: *writer.Writer, v: T, signed: bool, sp: *Spec) res[usize, WriteError] {
+fun fmt_wide[T](o: *Out, buf: *u8, v: T, signed: bool, sp: *Spec) err[WriteError] {
     var x:   T    = v;
     val neg: bool = signed && sp.radix == 10 && !sp.chr && (x >> ($size_of(T) * 8 - 1)::T) != 0;
     if (neg) { x = ~x + 1::T; }
 
-    var buf:  [WIDE_FIELD]u8;
-    var i:    usize = WIDE_FIELD;
+    val cap:  usize = $size_of(T) * 8;
+    var i:    usize = cap;
     var lead: usize = 0;
     if (sp.chr) {
         i      = i - 1;
         buf[i] = x::u8;
     }
     or {
-        i = put_digits_wide[T](?buf[0], i, x, sp.radix, sp.upper);
+        i = put_digits_wide[T](buf, i, x, sp.radix, sp.upper);
         if (neg) {
             i      = i - 1;
             buf[i] = '-';
             lead   = 1;
         }
     }
-    ret emit_field(w, ?buf[i], WIDE_FIELD - i, lead, true, sp);
+    ret emit_field(o, ?buf[i], cap - i, lead, true, sp);
+}
+
+# fmt_wide over a field of each width
+fun fmt_u128(o: *Out, v: u128, signed: bool, sp: *Spec) err[WriteError] {
+    var buf: [128]u8;
+    ret fmt_wide[u128](o, ?buf[0], v, signed, sp);
+}
+
+fun fmt_u256(o: *Out, v: u256, signed: bool, sp: *Spec) err[WriteError] {
+    var buf: [256]u8;
+    ret fmt_wide[u256](o, ?buf[0], v, signed, sp);
+}
+
+fun fmt_u512(o: *Out, v: u512, signed: bool, sp: *Spec) err[WriteError] {
+    var buf: [512]u8;
+    ret fmt_wide[u512](o, ?buf[0], v, signed, sp);
 }
 
 # format a float of any ieee.Format row in shortest round-trip decimal with width
 # padding, its digits found in stack storage of type W sized for the row
-fun fmt_float_field[W](w: *writer.Writer, fmt: ieee.Format, bits: u128, sp: *Spec) res[usize, WriteError] {
+fun fmt_float_field[W](o: *Out, fmt: ieee.Format, bits: u128, sp: *Spec) err[WriteError] {
     var out: [SHORTEST_LINE]u8;
     var l:   Line = Line{buf: ?out[0], n: 0};
-    put_shortest_in[W](?l, fmt, bits);
+    put_shortest_row[W](?l, fmt, bits);
     val p:    ieee.Fields = ieee.fields(fmt, bits);
     var lead: usize       = 0;
     if (l.n > 0 && out[0] == '-') { lead = 1; }
-    ret emit_field(w, ?out[0], l.n, lead, p.field != ieee.exp_field_max(fmt), sp);
+    ret emit_field(o, ?out[0], l.n, lead, p.field != ieee.exp_field_max(fmt), sp);
 }
 
 # format a pointer as 0x-prefixed hex with width padding
-fun fmt_ptr_field(w: *writer.Writer, p: ptr, sp: *Spec) res[usize, WriteError] {
-    var scratch: [64]u8;
-    var s:       Span = Span{buf: ?scratch[0], len: 0, cap: 64};
-    var bw:      writer.Writer;
-    bw.ctx      = (?s)::ptr;
-    bw.fn_write = span_write;
-
-    val res_write_ptr: res[usize, WriteError] = write_ptr(?bw, p);
-    if (sel res_write_ptr.err) { ret res_write_ptr; }
-    ret emit_field(w, ?scratch[0], s.len, 2, true, sp);
+fun fmt_ptr_field(o: *Out, p: ptr, sp: *Spec) err[WriteError] {
+    var buf: [HEX_FIELD + 2]u8;
+    var i:   usize = put_digits(16, ?buf[0], HEX_FIELD + 2, p::usize::u64, false, 1);
+    i          = i - 2;
+    buf[i]     = '0';
+    buf[i + 1] = 'x';
+    ret emit_field(o, ?buf[i], HEX_FIELD + 2 - i, 2, true, sp);
 }
 
-# write a string with width padding (space-padded; right-aligned
+# append a string with width padding (space-padded; right-aligned
 # by default, left-aligned when sp.left is set).
-fun fmt_str_field(w: *writer.Writer, sv: str, sp: *Spec) res[usize, WriteError] {
+fun fmt_str_field(o: *Out, sv: str, sp: *Spec) err[WriteError] {
     var n: usize = 0;
     if (sv != nil) { n = str_len(sv); }
-    if (sp.width <= n) {
-        ret write_str(w, sv);
-    }
-    val pad: usize = sp.width - n;
-
-    if (sp.left) {
-        val res_write_str: res[usize, WriteError] = write_str(w, sv);
-        if (sel res_write_str.err) { ret res_write_str; }
-        val res_emit_pad: res[usize, WriteError] = emit_pad(w, ' ', pad);
-        if (sel res_emit_pad.err) { ret res[usize, WriteError].err{writer.advance(res_emit_pad.err, n)}; }
-        ret res[usize, WriteError].ok{sp.width};
-    }
-
-    val res_emit_pad: res[usize, WriteError] = emit_pad(w, ' ', pad);
-    if (sel res_emit_pad.err) { ret res_emit_pad; }
-    val res_write_str: res[usize, WriteError] = write_str(w, sv);
-    if (sel res_write_str.err) { ret res[usize, WriteError].err{writer.advance(res_write_str.err, pad)}; }
-    ret res[usize, WriteError].ok{sp.width};
+    ret emit_field(o, sv, n, 0, false, sp);
 }
 
 # a format argument with its type erased to the rendering it takes
@@ -1324,20 +1954,20 @@ fun arg_of(va: ...) Arg {
 }
 
 # render one erased argument per spec with width padding
-fun render(w: *writer.Writer, a: *Arg, sp: *Spec) res[usize, WriteError] {
-    if (sel a.text)        { ret fmt_str_field(w, a.text, sp); }
-    or (sel a.pointer)     { ret fmt_ptr_field(w, a.pointer, sp); }
-    or (sel a.signed)      { ret fmt_i64(w, a.signed, sp); }
-    or (sel a.unsigned)    { ret fmt_int(w, a.unsigned::u128, false, sp); }
-    or (sel a.signed128)   { ret fmt_i128(w, @a.signed128, sp); }
-    or (sel a.unsigned128) { ret fmt_int(w, @a.unsigned128, false, sp); }
-    or (sel a.signed256)   { ret fmt_wide[u256](w, (@a.signed256)::u256, true, sp); }
-    or (sel a.unsigned256) { ret fmt_wide[u256](w, @a.unsigned256, false, sp); }
-    or (sel a.signed512)   { ret fmt_wide[u512](w, (@a.signed512)::u512, true, sp); }
-    or (sel a.unsigned512) { ret fmt_wide[u512](w, @a.unsigned512, false, sp); }
-    or (sel a.float64)     { ret fmt_float_field[F64WriteWork](w, ieee.F64, f64_bits(a.float64), sp); }
-    or (sel a.float32)     { ret fmt_float_field[F32WriteWork](w, ieee.F32, f32_bits(a.float32), sp); }
-    ret fmt_float_field[F16WriteWork](w, ieee.F16, f16_bits(a.float16), sp);
+fun render(o: *Out, a: *Arg, sp: *Spec) err[WriteError] {
+    if (sel a.text)        { ret fmt_str_field(o, a.text, sp); }
+    or (sel a.pointer)     { ret fmt_ptr_field(o, a.pointer, sp); }
+    or (sel a.signed)      { ret fmt_i64(o, a.signed, sp); }
+    or (sel a.unsigned)    { ret fmt_u64(o, a.unsigned, false, sp); }
+    or (sel a.signed128)   { ret fmt_u128(o, (@a.signed128)::u128, true, sp); }
+    or (sel a.unsigned128) { ret fmt_u128(o, @a.unsigned128, false, sp); }
+    or (sel a.signed256)   { ret fmt_u256(o, (@a.signed256)::u256, true, sp); }
+    or (sel a.unsigned256) { ret fmt_u256(o, @a.unsigned256, false, sp); }
+    or (sel a.signed512)   { ret fmt_u512(o, (@a.signed512)::u512, true, sp); }
+    or (sel a.unsigned512) { ret fmt_u512(o, @a.unsigned512, false, sp); }
+    or (sel a.float64)     { ret fmt_float_field[F64WriteWork](o, ieee.F64, f64_bits(a.float64), sp); }
+    or (sel a.float32)     { ret fmt_float_field[F32WriteWork](o, ieee.F32, f32_bits(a.float32), sp); }
+    ret fmt_float_field[F16WriteWork](o, ieee.F16, f16_bits(a.float16), sp);
 }
 
 # write values in their default rendering, the `{}` of vformat without a
@@ -1353,51 +1983,81 @@ fun render(w: *writer.Writer, a: *Arg, sp: *Spec) res[usize, WriteError] {
 # va:  the values to render
 # ret: bytes written, or the writer's failure with the persisted prefix
 pub fun write_value(w: *writer.Writer, va: ...) res[usize, WriteError] {
-    var sp:    Spec  = plain_spec();
-    var total: usize = 0;
+    var sp: Spec = plain_spec();
+    var o:  Out;
+    out_open(?o, w);
     $each v in va {
-        var a:        Arg                    = arg_of(?v);
-        val rendered: res[usize, WriteError] = render(w, ?a, ?sp);
-        if (sel rendered.err) { ret res[usize, WriteError].err{writer.advance(rendered.err, total)}; }
-        total = total + rendered.ok;
+        var a:        Arg             = arg_of(?v);
+        val rendered: err[WriteError] = render(?o, ?a, ?sp);
+        if (sel rendered.err) { ret res[usize, WriteError].err{rendered.err}; }
     }
-    ret res[usize, WriteError].ok{total};
+    val err_flushed: err[WriteError] = out_flush(?o);
+    if (sel err_flushed.err) { ret res[usize, WriteError].err{err_flushed.err}; }
+    ret res[usize, WriteError].ok{o.sent};
 }
 
 # a format's progress through its string, carried between its holes
 # ---
-# w:      target writer
-# fmt:    format string
-# at:     offset of the next unscanned byte
-# total:  bytes written so far
-# failed: a hole failed, and nothing more is written
-# error:  the failure when failed is set
+# w:            target writer
+# fmt:          format string
+# at:           offset of the next unscanned byte
+# total:        bytes written so far
+# failed:       a hole failed, and nothing more is written
+# error:        the failure when failed is set
+# malformed:    some text did not parse and was written as it stands
+# malformed_at: offset of the first text that did not parse
 rec Scan {
-    w:      *writer.Writer;
-    fmt:    str;
-    at:     usize;
-    total:  usize;
-    failed: bool;
-    error:  FormatError;
+    o:            Out;
+    fmt:          str;
+    at:           usize;
+    failed:       bool;
+    error:        FormatError;
+    malformed:    bool;
+    malformed_at: usize;
+}
+
+# note text that did not parse at offset at, keeping the first
+fun note_malformed(sc: *Scan, at: usize) {
+    if (sc.malformed) { ret; }
+    sc.malformed    = true;
+    sc.malformed_at = at;
+}
+
+# write the hole at sc.at as it stands, through its `}` or to the end of the
+# string when it never closes, and move sc.at past it
+fun emit_verbatim_hole(sc: *Scan) err[FormatError] {
+    val start: usize = sc.at;
+    var i:     usize = start + 1;
+    for (sc.fmt[i] != 0 && sc.fmt[i] != '}') { i = i + 1; }
+    if (sc.fmt[i] == '}') { i = i + 1; }
+
+    val err_put: err[WriteError] = out_put(?sc.o, ?sc.fmt[start], i - start);
+    if (sel err_put.err) { ret err[FormatError].err{FormatError.write{err_put.err}}; }
+    sc.at = i;
+    ret err[FormatError].ok{};
 }
 
 # write the literal text up to the next hole and render one argument into it
 fun hole(sc: *Scan, a: *Arg) err[FormatError] {
-    val res_lit: res[bool, FormatError] = emit_literal(sc.w, sc.fmt, ?sc.at, ?sc.total);
+    val res_lit: res[bool, FormatError] = emit_literal(sc);
     if (sel res_lit.err) { ret err[FormatError].err{res_lit.err}; }
     if (!res_lit.ok)     { ret err[FormatError].err{FormatError.few_holes{sc.at}}; }
 
-    val res_spr: res[Spec, FormatError] = parse_spec(sc.fmt, ?sc.at);
-    if (sel res_spr.err) { ret err[FormatError].err{res_spr.err}; }
-    var sp: Spec = res_spr.ok;
+    # a hole that does not parse is written as it stands and takes its argument
+    var sp:     Spec       = Spec{radix: 10};
+    val parsed: err[usize] = parse_spec(sc.fmt, ?sc.at, ?sp);
+    if (sel parsed.err) {
+        note_malformed(sc, parsed.err);
+        ret emit_verbatim_hole(sc);
+    }
 
-    val rendered: res[usize, WriteError] = render(sc.w, a, ?sp);
-    if (sel rendered.err) { ret err[FormatError].err{FormatError.write{writer.advance(rendered.err, sc.total)}}; }
-    sc.total = sc.total + rendered.ok;
+    val rendered: err[WriteError] = render(?sc.o, a, ?sp);
+    if (sel rendered.err) { ret err[FormatError].err{FormatError.write{rendered.err}}; }
     ret err[FormatError].ok{};
 }
 
 # fill the next hole with one argument, unless an earlier hole failed
+#[inline("always")]
 fun scan_hole(sc: *Scan, a: Arg) {
     if (sc.failed) { ret; }
     val filled: err[FormatError] = hole(sc, ?a);
@@ -1408,14 +2068,27 @@ fun scan_hole(sc: *Scan, a: Arg) {
 }
 
 # write the literal text after the last hole and state the format's outcome
+# ---
+# a write failure wins, since it carries the persisted prefix. text that did
+# not parse comes next, ahead of a hole/argument count mismatch, since a
+# malformed hole shifts the count.
 fun scan_end(sc: *Scan) res[usize, FormatError] {
-    if (sc.failed) { ret res[usize, FormatError].err{sc.error}; }
+    if (sc.failed && sel sc.error.write) { ret res[usize, FormatError].err{sc.error}; }
 
-    val res_tail: res[bool, FormatError] = emit_literal(sc.w, sc.fmt, ?sc.at, ?sc.total);
-    if (sel res_tail.err) { ret res[usize, FormatError].err{res_tail.err}; }
-    if (res_tail.ok)      { ret res[usize, FormatError].err{FormatError.many_holes{sc.at}}; }
+    var more: bool = false;
+    if (!sc.failed) {
+        val res_tail: res[bool, FormatError] = emit_literal(sc);
+        if (sel res_tail.err) { ret res[usize, FormatError].err{res_tail.err}; }
+        more = res_tail.ok;
+    }
+    # what was staged reaches the writer whatever the format's own outcome
+    val err_flushed: err[WriteError] = out_flush(?sc.o);
+    if (sel err_flushed.err) { ret res[usize, FormatError].err{FormatError.write{err_flushed.err}}; }
+    if (sc.malformed)        { ret res[usize, FormatError].err{FormatError.syntax{sc.malformed_at}}; }
+    if (sc.failed)           { ret res[usize, FormatError].err{sc.error}; }
+    if (more)                { ret res[usize, FormatError].err{FormatError.many_holes{sc.at}}; }
 
-    ret res[usize, FormatError].ok{sc.total};
+    ret res[usize, FormatError].ok{sc.o.sent};
 }
 
 # format a comptime-variadic pack into a writer
@@ -1424,8 +2097,9 @@ fun scan_end(sc: *Scan) res[usize, FormatError] {
 # decimal, str -> text, ptr -> 0xHEX, f64/f32/f16 -> shortest round-trip decimal
 # at its own width. specs:
 # `{:x}`/`{:X}` hex, `{:b}` binary, `{:c}` low-byte char, `{:N}`/`{:0N}` minimum
-# width (right-align), `{:<N}` left-align. `{{` and `}}` are literal-brace
-# escapes. each argument is erased to an Arg where the pack is unrolled, so an
+# width (right-align, also `{:>N}`), `{:<N}` left-align. `{{` and `}}` are
+# literal-brace escapes. a hole that does not parse, or a lone `}`, is written
+# as it stands and the scan goes on, returning syntax at the first one. each argument is erased to an Arg where the pack is unrolled, so an
 # argument of a type with no rendering is a compile error, and the format scan
 # runs in one function shared by every pack shape.
 # ---
@@ -1435,7 +2109,8 @@ fun scan_end(sc: *Scan) res[usize, FormatError] {
 # ret: total bytes written, or the failure; a write failure carries the bytes
 #      persisted before it
 pub fun vformat(w: *writer.Writer, fmt: str, va: ...) res[usize, FormatError] {
-    var sc: Scan = Scan{w: w, fmt: fmt};
+    var sc: Scan = Scan{fmt: fmt};
+    out_open(?sc.o, w);
     $each v in va {
         scan_hole(?sc, arg_of(?v));
     }
@@ -1493,8 +2168,10 @@ pub fun sprint(a: *A.Allocator, fmt: str, va: ...) res[str, FormatError] {
     # span_write never hits its capacity guard
     var s:  Span = Span{buf: buf, len: 0, cap: total};
     var bw: writer.Writer;
-    bw.ctx      = (?s)::ptr;
-    bw.fn_write = span_write;
+    bw.ctx       = (?s)::ptr;
+    bw.fn_write  = span_write;
+    bw.fn_lend   = span_lend;
+    bw.fn_commit = span_commit;
     val res_vformat_fmt: res[usize, FormatError] = vformat(?bw, fmt, va...);
     if (sel res_vformat_fmt.err) {
         A.deallocate[char](a, buf, total + 1);
@@ -1658,6 +2335,34 @@ $if (capability.HOSTED) {
         if (!captured(fmt_capture(?s[0], 64, "{:b}", 10::u8), ?s[0], "1010"))                 { ret 13; }
         if (!captured(fmt_capture(?s[0], 64, "[{:08b}]", 5::u64), ?s[0], "[00000101]"))       { ret 14; }
         if (!captured(fmt_capture(?s[0], 64, "{:b}", 0::u64), ?s[0], "0"))                    { ret 15; }
+        # `>` spells the default right alignment
+        if (!captured(fmt_capture(?s[0], 64, "[{:>5}]", 42::i64), ?s[0], "[   42]"))    { ret 16; }
+        if (!captured(fmt_capture(?s[0], 64, "[{:>05}]", -42::i64), ?s[0], "[-0042]"))  { ret 17; }
+        if (!captured(fmt_capture(?s[0], 64, "[{:>5}]", "hi"), ?s[0], "[   hi]"))       { ret 18; }
+        if (!captured(fmt_capture(?s[0], 64, "[{:>6x}]", 255::u64), ?s[0], "[    ff]")) { ret 19; }
+        ret 0;
+    }
+
+    # whether a capture failed with syntax at offset at and wrote exactly want
+    #[testing]
+    fun malformed(r: res[usize, FormatError], at: usize, s: *u8, want: str) bool {
+        if (!sel r.err)        { ret false; }
+        if (!sel r.err.syntax) { ret false; }
+        ret r.err.syntax == at && str_equals(s, want);
+    }
+
+    # text that does not parse is written as it stands and the format goes on,
+    # a malformed hole taking its argument, and the first offset is reported
+    test format__malformed_text_written_literally {
+        var s: [64]u8;
+        if (!malformed(fmt_capture(?s[0], 64, "{:<4}|{:^3}|{}", 1::i64, 2::i64, 3::i64), 8, ?s[0], "1   |{:^3}|3")) { ret 1; }
+        # an unclosed hole runs to the end of the string
+        if (!malformed(fmt_capture(?s[0], 64, "a{}b{:<4", 1::i64, 2::i64), 8, ?s[0], "a1b{:<4")) { ret 2; }
+        if (!malformed(fmt_capture(?s[0], 64, "x{", 1::i64), 2, ?s[0], "x{"))                    { ret 3; }
+        # a lone `}` stays in the text and the next hole still fills
+        if (!malformed(fmt_capture(?s[0], 64, "a}b{}", 7::i64), 1, ?s[0], "a}b7")) { ret 4; }
+        # the first malformed text is the one reported
+        if (!malformed(fmt_capture(?s[0], 64, "{:q} {:z}", 1::i64, 2::i64), 2, ?s[0], "{:q} {:z}")) { ret 5; }
         ret 0;
     }
 
@@ -1819,6 +2524,20 @@ $if (capability.HOSTED) {
         if (!sel res_lit.err.write)                   { ret 11; }
         if (writer.persisted(res_lit.err.write) != 4) { ret 12; }
         if (!str_equals(?s[0], "12xy"))               { ret 13; }
+
+        # a line past the staging buffer reaches a sink that takes 70 of its 100
+        # bytes: the prefix is exact across the flush boundary
+        var long:     [128]u8;
+        val want:     str                     = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00042-17";
+        val res_long: res[usize, FormatError] = fmt_capture(?long[0], 70, "{}{:05}{}", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 42::i64, -17::i64);
+        if (!sel res_long.err)                          { ret 14; }
+        if (!sel res_long.err.write)                    { ret 15; }
+        if (writer.persisted(res_long.err.write) != 70) { ret 16; }
+        if (!str_region_equals(want, 0, 70, ?long[0]))  { ret 17; }
+        val res_whole: res[usize, FormatError] = fmt_capture(?long[0], 128, "{}{:05}{}", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 42::i64, -17::i64);
+        if (sel res_whole.err)           { ret 18; }
+        if (res_whole.ok != 100)         { ret 19; }
+        if (!str_equals(?long[0], want)) { ret 20; }
         ret 0;
     }
 
@@ -1921,6 +2640,128 @@ $if (capability.HOSTED) {
 
     # sprint renders into an allocation of exactly str_len + 1 bytes, an empty
     # format into a non-nil empty string, and a nil str argument as nothing
+    # what a format did to a writer: the bytes that reached the end sink, the
+    # outcome, and the persisted count a buffered writer reports
+    #[testing]
+    rec Outcome {
+        bytes:  [256]u8;
+        n:      usize;
+        ok:     bool;
+        count:  usize;
+        error:  FormatError;
+        pushed: usize;
+    }
+
+    # the formats every writer kind is driven through: literal runs past the
+    # stage, padded fields past the fill chunk, escapes, and a malformed hole
+    #[testing]
+    fun lend_case(w: *writer.Writer, case: usize) res[usize, FormatError] {
+        if (case == 0) { ret format(w, "ab{:5}cd{}xyz{:<6}|{{}}", 42::i64, "hi", -7::i64); }
+        if (case == 1) { ret format(w, "item_{}", 1234567::i64); }
+        if (case == 2) { ret format(w, "{:040}|{:<37}|{}", 9::u64, "left", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); }
+        if (case == 3) { ret format(w, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb{:x}", 0xBEEF::u64); }
+        ret format(w, "x{:q}y{}z}", 1::i64, 2::i64);
+    }
+
+    #[testing]
+    val LEND_CASES: usize = 5;
+
+    # drive one case through one writer kind, lending or with the lend fields nil
+    # ---
+    # kind: 0 buffered over a roomy sink, 1 buffered over a sink that fails, 2
+    #       unbuffered passthrough, 3 fixed memory that fills, 4 memory at a
+    #       limit, 5 growing memory, 6 an exact span
+    #[testing]
+    fun lend_drive(kind: usize, case: usize, lend: bool, o: *Outcome) {
+        var store: [256]u8;
+        var tb:    Buf = Buf{data: ?o.bytes[0], len: 0, cap: 255};
+        var inner: writer.Writer;
+        inner.ctx      = (?tb)::ptr;
+        inner.fn_write = testbuf_write;
+        var b:    writer.Buffered;
+        var m:    writer.Memory;
+        var sp:   Span;
+        var heap: [4096]u8;
+        var st:   fixed.FixedState;
+        var a:    A.Allocator;
+        var w:    writer.Writer;
+        if (kind == 0) { w = writer.buffered(?b, ?inner, ?store[0], 8); }
+        or (kind == 1) {
+            tb.cap = 13;
+            w      = writer.buffered(?b, ?inner, ?store[0], 8);
+        }
+        or (kind == 2) { w = writer.buffered(?b, ?inner, ?store[0], 0); }
+        or (kind == 3) { w = writer.memory(?m, ?o.bytes[0], 12); }
+        or (kind == 4) {
+            w       = writer.memory(?m, ?o.bytes[0], 200);
+            m.limit = opt[usize].some{9};
+        }
+        or (kind == 5) {
+            fixed.make(?a, ?st, ?heap[0], 4096);
+            w = writer.memory_growing(?m, ?a);
+        }
+        or {
+            sp = Span{buf: ?o.bytes[0], len: 0, cap: 21};
+            w  = writer.Writer{ctx: (?sp)::ptr, fn_write: span_write, fn_lend: span_lend, fn_commit: span_commit};
+        }
+        if (!lend) {
+            w.fn_lend   = nil;
+            w.fn_commit = nil;
+        }
+
+        val done: res[usize, FormatError] = lend_case(?w, case);
+        o.ok = sel done.ok;
+        if (sel done.ok) { o.count = done.ok; }
+        or               { o.error = done.err; }
+
+        if (kind <= 2) {
+            val err_flushed: err[WriteError] = writer.flush(?b);
+            o.pushed = writer.pushed(?b);
+            o.n      = tb.len;
+        }
+        or (kind == 5) {
+            o.n = m.len;
+            memory.raw_copy((?o.bytes[0])::ptr, m.buf::ptr, m.len);
+        }
+        or (kind == 6) { o.n = sp.len; }
+        or             { o.n = m.len; }
+    }
+
+    # the same outcome, case for case: bytes, result, failure and its prefix
+    #[testing]
+    fun same_outcome(x: *Outcome, y: *Outcome) bool {
+        if (x.n != y.n || x.ok != y.ok || x.pushed != y.pushed)   { ret false; }
+        if (!str_region_equals(?x.bytes[0], 0, x.n, ?y.bytes[0])) { ret false; }
+        if (x.ok)                                                 { ret x.count == y.count; }
+        if (sel x.error.write) {
+            if (!sel y.error.write) { ret false; }
+            ret writer.persisted(x.error.write) == writer.persisted(y.error.write);
+        }
+        if (sel x.error.syntax) {
+            if (!sel y.error.syntax) { ret false; }
+            ret x.error.syntax == y.error.syntax;
+        }
+        ret !sel y.error.write && !sel y.error.syntax;
+    }
+
+    # a writer that lends its buffer produces exactly what it produces through
+    # its write alone, across pushes, inner failures, fills, limits and growth
+    test format__lent_writers_match_their_write_path {
+        var kind: usize = 0;
+        for (kind < 7) {
+            var case: usize = 0;
+            for (case < LEND_CASES) {
+                var lent:  Outcome;
+                var plain: Outcome;
+                lend_drive(kind, case, true, ?lent);
+                lend_drive(kind, case, false, ?plain);
+                if (!same_outcome(?lent, ?plain)) { ret (1 + kind * 10 + case)::i32; }
+                case = case + 1;
+            }
+            kind = kind + 1;
+        }
+    }
+
     test sprint__renders_into_an_exact_allocation {
         var buf: [4096]u8;
         var st:  fixed.FixedState;
@@ -2142,6 +2983,71 @@ $if (capability.HOSTED) {
         ret 0;
     }
 
+    # write_f64 splits a binary64 at constant widths and writes what write_float
+    # writes for the row, at the edges, the specials and random patterns
+    test float__write_f64_matches_write_float_for_binary64 {
+        val edges: [12]u64 = [12]u64{
+            1, 2, 0x000FFFFFFFFFFFFF, 0x0010000000000000, 0x0010000000000001, 0x7FEFFFFFFFFFFFFF,
+            0, 0x8000000000000000, 0x7FF0000000000000, 0xFFF0000000000000, 0x7FF8000000000000, 0x3FBF9ADD3739635F
+        };
+        var work: F64WriteWork;
+        var seed: u64   = 0x2545F4914F6CDD1D;
+        var n:    usize = 0;
+        for (n < 4012) {
+            var bits: u64 = 0;
+            if (n < 12) { bits = edges[n]; }
+            or {
+                seed = seed ^ (seed << 13);
+                seed = seed ^ (seed >> 7);
+                seed = seed ^ (seed << 17);
+                bits = seed;
+                # every other one in the plain range, 1e-4 to 1e17
+                if (n % 2 == 1) { bits = (bits & 0x800FFFFFFFFFFFFF) | ((1009 + (bits >> 52) % 70) << 52); }
+            }
+            var a:  [64]u8;
+            var ta: Buf;
+            var wa: writer.Writer          = sink(?ta, ?a[0], 63);
+            var b:  [64]u8;
+            var tb: Buf;
+            var wb: writer.Writer          = sink(?tb, ?b[0], 63);
+            val ra: res[usize, WriteError] = write_f64(?wa, as_f64(bits));
+            val rb: res[usize, WriteError] = write_float(?wb, ieee.F64, bits::u128, ?work[0]);
+            if (sel ra.err || sel rb.err)                                                                           { ret 1; }
+            if (ta.len != tb.len || !memory.raw_equal((?a[0])::ptr, (?b[0])::ptr, ta.len))                          { ret 2; }
+            if ((bits & 0x7FF0000000000000) != 0x7FF0000000000000 && !trip(ieee.F64, bits::u128, TRIP_SHORTEST, 0)) { ret 3; }
+
+            # the digits laid out in place match them laid out from an array
+            val p: ieee.Fields = ieee.fields(ieee.F64, bits::u128);
+            if (p.field != 0x7FF && (p.field != 0 || p.frac != 0)) {
+                var f: u128;
+                var e: i64;
+                ieee.value(ieee.F64, p, ?f, ?e);
+                var r: scale.Decimal;
+                if (scale.shortest(ieee.F64, f, e, ?r)) {
+                    var dig: [24]u8;
+                    val nd:  usize = spread(r.d, ?dig[0]);
+                    var k:   usize = 0;
+                    for (k < nd) {
+                        dig[k] = dig[k] + '0';
+                        k      = k + 1;
+                    }
+                    var c: [64]u8;
+                    var l: Line = Line{buf: ?c[0], n: 0};
+                    lay_out(?l, p.neg, ?dig[0], nd, nd::i64 + r.p);
+                    if (l.n != ta.len || !memory.raw_equal((?a[0])::ptr, (?c[0])::ptr, l.n)) { ret 5; }
+                }
+            }
+            n = n + 1;
+        }
+        var s:  [64]u8;
+        var tb: Buf;
+        var w:  writer.Writer = sink(?tb, ?s[0], 63);
+        if (!wrote(write_f64(?w, 0.12345678), ?tb, "0.12345678"))                                             { ret 4; }
+        if (!golden_eq(0.001, "0.001") || !golden_eq(0.0001234, "0.0001234") || !golden_eq(1234.5, "1234.5")) { ret 6; }
+        if (!golden_eq(0.000015, "1.5e-5") || !golden_eq(-120.0, "-120") || !golden_eq(7.0e22, "7e22"))       { ret 7; }
+        ret 0;
+    }
+
     # each row's stack storage is exactly what its writers ask for
     test float__every_row_sizes_its_writer_storage {
         if (write_float_work(ieee.F16) != $length_of(F16WriteWork) || write_float_g_work(ieee.F16) != $length_of(F16WriteGWork))     { ret 1; }
@@ -2253,6 +3159,86 @@ $if (capability.HOSTED) {
     # every expected string is glibc printf's `%.Ng` of the same binary64, or of the
     # binary32 or binary16 widened exactly: put_fixed's branches on binary64, then
     # each narrow row's smallest subnormal and largest finite
+    #[testing]
+    fun f64_f_is(bits: u64, places: usize, want: str) bool {
+        var s:  [1024]u8;
+        var tb: Buf;
+        var w:  writer.Writer = sink(?tb, ?s[0], 1023);
+        ret wrote(write_f64_f(?w, as_f64(bits), places), ?tb, want);
+    }
+
+    #[testing]
+    fun f32_f_is(bits: u32, places: usize, want: str) bool {
+        var s:  [1024]u8;
+        var tb: Buf;
+        var w:  writer.Writer = sink(?tb, ?s[0], 1023);
+        ret wrote(write_f32_f(?w, as_f32(bits), places), ?tb, want);
+    }
+
+    #[testing]
+    fun f16_f_is(bits: u16, places: usize, want: str) bool {
+        var s:  [1024]u8;
+        var tb: Buf;
+        var w:  writer.Writer = sink(?tb, ?s[0], 1023);
+        ret wrote(write_f16_f(?w, as_f16(bits), places), ?tb, want);
+    }
+
+    # `%.Nf` at each width matches glibc's snprintf at ties, signed zeros and specials, and the extremes
+    test write_float_f__matches_printf {
+        if (!f64_f_is(0x3FF8000000000000, 0, "2"))                                                                                                                                                                                                                                                                                                                                              { ret 1; }
+        if (!f64_f_is(0x4004000000000000, 0, "2"))                                                                                                                                                                                                                                                                                                                                              { ret 2; }
+        if (!f64_f_is(0x3FE0000000000000, 0, "0"))                                                                                                                                                                                                                                                                                                                                              { ret 3; }
+        if (!f64_f_is(0x3FF4000000000000, 0, "1"))                                                                                                                                                                                                                                                                                                                                              { ret 4; }
+        if (!f64_f_is(0x3F847AE147AE147B, 2, "0.01"))                                                                                                                                                                                                                                                                                                                                           { ret 5; }
+        if (!f64_f_is(0x400400A3D70A3D71, 2, "2.50"))                                                                                                                                                                                                                                                                                                                                           { ret 6; }
+        if (!f64_f_is(0x8000000000000000, 2, "-0.00"))                                                                                                                                                                                                                                                                                                                                          { ret 7; }
+        if (!f64_f_is(0x8000000000000000, 0, "-0"))                                                                                                                                                                                                                                                                                                                                             { ret 8; }
+        if (!f64_f_is(0x0000000000000001, 3, "0.000"))                                                                                                                                                                                                                                                                                                                                          { ret 9; }
+        if (!f64_f_is(0x0000000000000001, 330, "0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004940656")) { ret 10; }
+        if (!f64_f_is(0x000FFFFFFFFFFFFF, 20, "0.00000000000000000000"))                                                                                                                                                                                                                                                                                                                        { ret 11; }
+        if (!f64_f_is(0x0010000000000000, 1, "0.0"))                                                                                                                                                                                                                                                                                                                                            { ret 12; }
+        if (!f64_f_is(0x7FEFFFFFFFFFFFFF, 0, "179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368"))                          { ret 13; }
+        if (!f64_f_is(0x7FEFFFFFFFFFFFFF, 2, "179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368.00"))                       { ret 14; }
+        if (!f64_f_is(0x7FF0000000000000, 2, "inf"))                                                                                                                                                                                                                                                                                                                                            { ret 15; }
+        if (!f64_f_is(0xFFF0000000000000, 2, "-inf"))                                                                                                                                                                                                                                                                                                                                           { ret 16; }
+        if (!f64_f_is(0x7FF8000000000000, 2, "nan"))                                                                                                                                                                                                                                                                                                                                            { ret 17; }
+        if (!f64_f_is(0xFFF8000000000000, 2, "-nan"))                                                                                                                                                                                                                                                                                                                                           { ret 18; }
+        if (!f64_f_is(0x3FB999999999999A, 20, "0.10000000000000000555"))                                                                                                                                                                                                                                                                                                                        { ret 19; }
+        if (!f64_f_is(0x44B52D02C7E14AF6, 2, "99999999999999991611392.00"))                                                                                                                                                                                                                                                                                                                     { ret 20; }
+        if (!f64_f_is(0x3FEFFFFFFFFFFFFF, 2, "1.00"))                                                                                                                                                                                                                                                                                                                                           { ret 21; }
+        if (!f64_f_is(0xBF50624DD2F1A9FC, 2, "-0.00"))                                                                                                                                                                                                                                                                                                                                          { ret 22; }
+        if (!f64_f_is(0x3F50624DD2F1A9FC, 3, "0.001"))                                                                                                                                                                                                                                                                                                                                          { ret 23; }
+        if (!f64_f_is(0x41DFFFFFFFC00000, 1, "2147483647.0"))                                                                                                                                                                                                                                                                                                                                   { ret 24; }
+        if (!f32_f_is(0x3FC00000, 0, "2"))                                                                                                                                                                                                                                                                                                                                                      { ret 31; }
+        if (!f32_f_is(0x40200000, 0, "2"))                                                                                                                                                                                                                                                                                                                                                      { ret 32; }
+        if (!f32_f_is(0x3DCCCCCD, 2, "0.10"))                                                                                                                                                                                                                                                                                                                                                   { ret 33; }
+        if (!f32_f_is(0x3DCCCCCD, 10, "0.1000000015"))                                                                                                                                                                                                                                                                                                                                          { ret 34; }
+        if (!f32_f_is(0x00000001, 50, "0.00000000000000000000000000000000000000000000140130"))                                                                                                                                                                                                                                                                                                  { ret 35; }
+        if (!f32_f_is(0x7F7FFFFF, 0, "340282346638528859811704183484516925440"))                                                                                                                                                                                                                                                                                                                { ret 36; }
+        if (!f32_f_is(0x7F7FFFFF, 3, "340282346638528859811704183484516925440.000"))                                                                                                                                                                                                                                                                                                            { ret 37; }
+        if (!f32_f_is(0x80000000, 1, "-0.0"))                                                                                                                                                                                                                                                                                                                                                   { ret 38; }
+        if (!f32_f_is(0x7F800000, 1, "inf"))                                                                                                                                                                                                                                                                                                                                                    { ret 39; }
+        if (!f32_f_is(0xFFC00000, 1, "-nan"))                                                                                                                                                                                                                                                                                                                                                   { ret 40; }
+        if (!f32_f_is(0x00800000, 40, "0.0000000000000000000000000000000000000118"))                                                                                                                                                                                                                                                                                                            { ret 41; }
+        if (!f16_f_is(0x3E00, 0, "2"))                                                                                                                                                                                                                                                                                                                                                          { ret 41; }
+        if (!f16_f_is(0x4100, 0, "2"))                                                                                                                                                                                                                                                                                                                                                          { ret 42; }
+        if (!f16_f_is(0x2E66, 2, "0.10"))                                                                                                                                                                                                                                                                                                                                                       { ret 43; }
+        if (!f16_f_is(0x0001, 8, "0.00000006"))                                                                                                                                                                                                                                                                                                                                                 { ret 44; }
+        if (!f16_f_is(0x0001, 30, "0.000000059604644775390625000000"))                                                                                                                                                                                                                                                                                                                          { ret 45; }
+        if (!f16_f_is(0x03FF, 10, "0.0000609756"))                                                                                                                                                                                                                                                                                                                                              { ret 46; }
+        if (!f16_f_is(0x7BFF, 0, "65504"))                                                                                                                                                                                                                                                                                                                                                      { ret 47; }
+        if (!f16_f_is(0x7BFF, 2, "65504.00"))                                                                                                                                                                                                                                                                                                                                                   { ret 48; }
+        if (!f16_f_is(0x8000, 3, "-0.000"))                                                                                                                                                                                                                                                                                                                                                     { ret 49; }
+        if (!f16_f_is(0x7C00, 0, "inf"))                                                                                                                                                                                                                                                                                                                                                        { ret 50; }
+        if (!f16_f_is(0xFC00, 0, "-inf"))                                                                                                                                                                                                                                                                                                                                                       { ret 51; }
+        if (!f16_f_is(0x7E00, 4, "nan"))                                                                                                                                                                                                                                                                                                                                                        { ret 52; }
+        if (!f16_f_is(0x3C01, 4, "1.0010"))                                                                                                                                                                                                                                                                                                                                                     { ret 53; }
+        # exact ties at the second place go to even
+        if (!f64_f_is(0x3FC0000000000000, 2, "0.12")) { ret 61; }
+        if (!f64_f_is(0x3FD8000000000000, 2, "0.38")) { ret 62; }
+        ret 0;
+    }
+
     test write_float_g__matches_printf {
         # 0.1
         if (!g64_is(0x3FB999999999999A, 17, "0.10000000000000001")) { ret 1; }
@@ -2397,5 +3383,183 @@ test put__decimal_fills_storage_from_its_start {
     if (!decimal_is(?buf[0], put_i64(?buf[0], 42), "42"))                          { ret 5; }
     val min: i64 = (1::u64 << 63)::i64;
     if (!decimal_is(?buf[0], put_i64(?buf[0], min), "-9223372036854775808")) { ret 6; }
+    ret 0;
+}
+
+# whether a float's text, put into the middle of storage whose every other
+# byte is a guard, is want, if given, and leaves every byte before dst and past
+# its length untouched
+#[testing]
+fun put_float_is(bits: u64, single: bool, want: str) bool {
+    var buf: [FLOAT_MAX + 16]u8;
+    var i:   usize = 0;
+    for (i < FLOAT_MAX + 16) {
+        buf[i] = 0xA5;
+        i      = i + 1;
+    }
+    val dst: *u8   = ?buf[8];
+    var n:   usize = 0;
+    if (single)                                   { n = put_f32(dst, (bits::u32):~f32); }
+    or                                            { n = put_f64(dst, bits:~f64); }
+    if (n == 0 || n > FLOAT_MAX)                  { ret false; }
+    if (want != nil && !decimal_is(dst, n, want)) { ret false; }
+    i = 0;
+    for (i < FLOAT_MAX + 16) {
+        if ((i < 8 || i >= 8 + n) && buf[i] != 0xA5) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# put_f64 and put_f32 write the shortest text in place, the longest forms
+# reaching FLOAT_MAX and no byte before dst or past what they return
+test put__floats_fill_storage_from_its_start {
+    if (!put_float_is(0x8010000000000000, false, "-2.2250738585072014e-308")) { ret 1; }
+    if (!put_float_is(0xFFEFFFFFFFFFFFFF, false, "-1.7976931348623157e308"))  { ret 2; }
+    if (!put_float_is(0x8000000000000001, false, "-5e-324"))                  { ret 3; }
+    if (!put_float_is(0x8000000000000000, false, "-0"))                       { ret 4; }
+    if (!put_float_is(0xFFF0000000000000, false, "-inf"))                     { ret 5; }
+    if (!put_float_is(0x7FF8000000000000, false, "nan"))                      { ret 6; }
+    if (!put_float_is(0x3FB999999999999A, false, "0.1"))                      { ret 7; }
+    if (!put_float_is(0xBF1A36E2EB1C432D, false, "-0.0001"))                  { ret 8; }
+    if (!put_float_is(0x80800000, true, "-1.1754944e-38"))                    { ret 9; }
+    if (!put_float_is(0xFF7FFFFF, true, "-3.4028235e38"))                     { ret 10; }
+    if (!put_float_is(0x3DCCCCCD, true, "0.1"))                               { ret 11; }
+    if (!put_float_is(0x80000001, true, "-1e-45"))                            { ret 12; }
+    var seed: u64   = 0x2545F4914F6CDD1D;
+    var k:    usize = 0;
+    for (k < 4000) {
+        seed = seed ^ (seed << 13);
+        seed = seed ^ (seed >> 7);
+        seed = seed ^ (seed << 17);
+        if (!put_float_is(seed, false, nil))             { ret 13; }
+        if (!put_float_is(seed & 0xFFFFFFFF, true, nil)) { ret 14; }
+        k = k + 1;
+    }
+    ret 0;
+}
+
+# a seeded xorshift for the randomized comparisons
+#[testing]
+fun mix(s: *u64) u64 {
+    @s = @s ^ (@s << 13);
+    @s = @s ^ (@s >> 7);
+    @s = @s ^ (@s << 17);
+    ret @s;
+}
+
+# whether a pattern's scaled shortest, fixed and decimals digits are the exact ones
+# ret: 0, or which comparison failed
+#[testing]
+fun scaled_is_exact(fmt: ieee.Format, bits: u128, work: *u32) i32 {
+    val p: ieee.Fields = ieee.fields(fmt, bits);
+    var f: u128;
+    var e: i64;
+    ieee.value(fmt, p, ?f, ?e);
+    var want: [800]u8;
+    var got:  [24]u8;
+    var wn:   usize = 0;
+    var wk:   i64   = 0;
+    shortest_digits(fmt, f, e, ?want[0], ?wn, ?wk, work);
+    var sr: scale.Decimal;
+    if (scale.shortest(fmt, f, e, ?sr)) {
+        val gn: usize = spread(sr.d, ?got[0]);
+        if (gn != wn || gn::i64 + sr.p != wk || !memory.raw_equal((?got[0])::ptr, (?want[0])::ptr, gn)) { ret 1; }
+    }
+
+    var n: usize = 1;
+    for (n <= scale.FIXED_MAX::usize) {
+        val k:  i64           = fixed_digits(fmt, f, e, n, ?want[0], work);
+        val fr: scale.Decimal = scale.fixed(f, e, n::i64);
+        if (spread(fr.d, ?got[0]) != n || n::i64 + fr.p != k || !memory.raw_equal((?got[0])::ptr, (?want[0])::ptr, n)) { ret 2; }
+        n = n + 1;
+    }
+
+    val places: [9]usize = [9]usize{0, 1, 2, 3, 5, 8, 11, 15, 18};
+    var j:      usize    = 0;
+    for (j < 9) {
+        var dr: scale.Decimal;
+        if (scale.decimals(f, e, places[j], ?dr)) {
+            if (dr.p != 0 - places[j]::i64) { ret 3; }
+            val dn:    usize = spread(dr.d, ?got[0]);
+            var en:    usize = 0;
+            val total: i64   = decimal_digits(fmt, f, e, places[j], ?want[0], ?en, work);
+            # the exact digits past en are zeros
+            if (total != dn::i64 || en > dn || !memory.raw_equal((?got[0])::ptr, (?want[0])::ptr, en)) { ret 4; }
+            var z: usize = en;
+            for (z < dn) {
+                if (got[z] != 0) { ret 5; }
+                z = z + 1;
+            }
+        }
+        j = j + 1;
+    }
+    ret 0;
+}
+
+# every finite nonzero binary16 and bfloat16 pattern takes the exact digits by scaling
+test float__scaled_digits_are_exact_for_every_narrow_pattern {
+    var work: F32WriteGWork;
+    var b:    u32 = 1;
+    for (b < 0x10000) {
+        val bits: u128 = b::u128;
+        if ((bits & 0x7FFF) != 0 && (bits & 0x7C00) != 0x7C00) {
+            val c: i32 = scaled_is_exact(ieee.F16, bits, ?work[0]);
+            if (c != 0) { ret c; }
+        }
+        if ((bits & 0x7FFF) != 0 && (bits & 0x7F80) != 0x7F80) {
+            val c: i32 = scaled_is_exact(ieee.BF16, bits, ?work[0]);
+            if (c != 0) { ret 10 + c; }
+        }
+        b = b + 1;
+    }
+    ret 0;
+}
+
+# binary32 and binary64 edges and seeded random patterns take the exact digits by scaling
+test float__scaled_digits_are_exact_for_wide_patterns {
+    var work:  F64WriteGWork;
+    val edges: [12]u64 = [12]u64{
+        1, 2, 3, 0x000FFFFFFFFFFFFF, 0x0010000000000000, 0x0010000000000001,
+        0x7FEFFFFFFFFFFFFF, 0x3FF0000000000000, 0x3FB999999999999A, 0x44B52D02C7E14AF6,
+        0x4340000000000001, 0x0000000000000400
+    };
+    var i: usize = 0;
+    for (i < 12) {
+        val c: i32 = scaled_is_exact(ieee.F64, edges[i]::u128, ?work[0]);
+        if (c != 0) { ret c; }
+        i = i + 1;
+    }
+    val edges32: [6]u32 = [6]u32{1, 0x007FFFFF, 0x00800000, 0x7F7FFFFF, 0x3DCCCCCD, 0x4B800001};
+    i = 0;
+    for (i < 6) {
+        val c: i32 = scaled_is_exact(ieee.F32, edges32[i]::u128, ?work[0]);
+        if (c != 0) { ret 10 + c; }
+        i = i + 1;
+    }
+    # the deepest subnormals, where the scaled shortest can leave a value undecided
+    var low: u64 = 1;
+    for (low <= 512) {
+        val c64: i32 = scaled_is_exact(ieee.F64, low::u128, ?work[0]);
+        if (c64 != 0) { ret 40 + c64; }
+        val c32: i32 = scaled_is_exact(ieee.F32, low::u128, ?work[0]);
+        if (c32 != 0) { ret 50 + c32; }
+        low = low + 1;
+    }
+    var s: u64   = 0x9E3779B97F4A7C15;
+    var n: usize = 0;
+    for (n < 2000) {
+        val r64: u64 = mix(?s);
+        if ((r64 & 0x7FFFFFFFFFFFFFFF) != 0 && (r64 & 0x7FF0000000000000) != 0x7FF0000000000000) {
+            val c: i32 = scaled_is_exact(ieee.F64, r64::u128, ?work[0]);
+            if (c != 0) { ret 20 + c; }
+        }
+        val r32: u32 = mix(?s)::u32;
+        if ((r32 & 0x7FFFFFFF) != 0 && (r32 & 0x7F800000) != 0x7F800000) {
+            val c: i32 = scaled_is_exact(ieee.F32, r32::u128, ?work[0]);
+            if (c != 0) { ret 30 + c; }
+        }
+        n = n + 1;
+    }
     ret 0;
 }

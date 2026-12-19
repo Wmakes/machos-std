@@ -39,9 +39,6 @@ val SIG_IGN: usize = 1;
 val SIG_ERR: usize = (-1)::isize::usize;
 
 # fcntl commands
-#
-# F_GETPATH and its MAXPATHLEN companion are gone: they existed only because
-# the raw-syscall backend had no getcwd, and getcwd(3) replaces both.
 pub val F_GETFD: i32 = 1;
 pub val F_SETFD: i32 = 2;
 pub val F_GETFL: i32 = 3;
@@ -226,6 +223,7 @@ pub fun terminate(code: i64) {
 #
 # the process-wide SIGABRT is what a debugger or crash reporter sees; if it
 # is ignored or handled, the exit below still ends the process.
+#[cold]
 #[noreturn]
 pub fun abort() {
     ls.kill(ls.getpid(), SIGABRT);
@@ -259,6 +257,51 @@ pub fun deallocate(p: ptr, size: usize) i64 {
     val result: i32 = ls.munmap(p, size);
     if (result == -1) { ret ls.fail_errno(); }
     ret result::i64;
+}
+
+# grow a mapping in place by mapping the free range past it, never moved
+# ---
+# p:        the mapping
+# size:     its size, whole pages
+# new_size: the size wanted, whole pages and larger than size
+# align:    the alignment a moved start would keep, unused
+# ret:      p when grown, or nil with the mapping untouched
+pub fun grow(p: ptr, size: usize, new_size: usize, align: usize) ptr {
+    if (p == nil || new_size <= size) { ret nil; }
+    val tail: usize = p::usize + size;
+    val more: usize = new_size - size;
+    # a hint without MAP_FIXED never replaces a mapping that is there
+    val mapped: ptr = ls.mmap(tail::ptr, more, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapped::usize == (-1)::isize::usize) { ret nil; }
+    if (mapped::usize != tail) {
+        ls.munmap(mapped, more);
+        ret nil;
+    }
+    ret p;
+}
+
+# reserve address space with no access, for commit to make usable a piece at a time
+# ---
+# size: bytes to reserve
+# ret:  the page-aligned reservation, released with deallocate, or nil when
+#       size is 0 or mmap fails
+pub fun reserve(size: usize) ptr {
+    if (size == 0) {
+        ret nil;
+    }
+    val mapped: ptr = ls.mmap(nil, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapped::usize == (-1)::isize::usize) { ret nil; }
+    ret mapped;
+}
+
+# make reserved pages readable and writable via mprotect
+# ---
+# p:    page-aligned start inside a reservation
+# size: bytes to commit
+# ret:  0 on success, or negative errno
+pub fun commit(p: ptr, size: usize) i64 {
+    if (ls.mprotect(p, size, PROT_READ | PROT_WRITE) == -1) { ret ls.fail_errno(); }
+    ret 0;
 }
 
 # map storage for secret-welded data: span locked bytes between two
@@ -1142,6 +1185,16 @@ pub fun getpgid(pid: i64) i64 {
     ret group::i64;
 }
 
+# getsid: read the session ID of a process
+# ---
+# pid: target process ID (0 = caller)
+# ret: session ID, or negative errno
+pub fun getsid(pid: i64) i64 {
+    val session: i32 = ls.getsid(pid::i32);
+    if (session < 0) { ret ls.fail_errno(); }
+    ret session::i64;
+}
+
 # signal every process in a group without reaping any of them
 #
 # unlike terminate_child, there is no waitid ownership probe first: a process
@@ -1337,7 +1390,7 @@ pub fun spawn_redirected_grouped(pathname: *u8, argv: **u8, envp: Environment, s
 # stderr_fd: descriptor to install as the child's stderr, or -1 to inherit
 # ret:       child PID on success, or negative errno
 pub fun spawn_redirected_in(pathname: *u8, argv: **u8, envp: Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
-    ret spawn_redirected_in_impl(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, 0);
+    ret spawn_redirected_in_impl(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, SPAWN_PLAIN);
 }
 
 # spawn a child with redirected streams and an explicit working directory,
@@ -1357,8 +1410,36 @@ pub fun spawn_redirected_in(pathname: *u8, argv: **u8, envp: Environment, cwd: *
 # stderr_fd: descriptor to install as the child's stderr, or -1 to inherit
 # ret:       child PID on success, or negative errno; the child's pgid equals its pid
 pub fun spawn_redirected_in_grouped(pathname: *u8, argv: **u8, envp: Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
-    ret spawn_redirected_in_impl(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, 1);
+    ret spawn_redirected_in_impl(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, SPAWN_GROUPED);
 }
+
+# spawn a child with redirected streams and an explicit working directory,
+# placed as the leader of its own new session with no controlling terminal
+#
+# the grouped spawn's handshake with setsid in place of setpgid. a session
+# leader also leads its own process group, so the child's pgid equals its pid
+# and terminate_group reaches it. with no controlling terminal, an open of
+# /dev/tty in the child or anything it starts fails rather than reaching the
+# terminal this process runs in.
+# ---
+# pathname:  path to executable
+# argv:      null-terminated argument array
+# envp:      the child's environment, given entries or inherited
+# cwd:       working directory for the child, or nil to inherit
+# stdin_fd:  descriptor to install as the child's stdin, or -1 to inherit
+# stdout_fd: descriptor to install as the child's stdout, or -1 to inherit
+# stderr_fd: descriptor to install as the child's stderr, or -1 to inherit
+# ret:       child PID on success, or negative errno; the child's sid and pgid equal its pid
+pub fun spawn_redirected_in_detached(pathname: *u8, argv: **u8, envp: Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
+    ret spawn_redirected_in_impl(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, SPAWN_DETACHED);
+}
+
+# how a spawn places its child: in this process's group and session, as the
+# leader of a new group, or as the leader of a new session with no
+# controlling terminal (which also leads its own group)
+val SPAWN_PLAIN:    i32 = 0;
+val SPAWN_GROUPED:  i32 = 1;
+val SPAWN_DETACHED: i32 = 2;
 
 # pipe records are complete before child readiness is observable
 fun group_handshake(fd: i32, status: *i64, sending: bool) i64 {
@@ -1401,15 +1482,16 @@ fun spawn_redirect(fd: i32, target: i32) i64 {
 
 # fork, redirect, change directory and exec, shared by every spawn form
 #
-# grouped nonzero makes the child the leader of a new process group, which it
-# confirms over a close-on-exec pipe before the parent returns
+# a grouped or detached mode makes the child the leader of a new process group
+# or session, which it confirms over a close-on-exec pipe before the parent
+# returns
 # ---
 # ret: child PID on success, or negative errno
-fun spawn_redirected_in_impl(pathname: *u8, argv: **u8, envp: Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, grouped: i32) i64 {
+fun spawn_redirected_in_impl(pathname: *u8, argv: **u8, envp: Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, mode: i32) i64 {
     val environment: **u8 = exec_environment(envp);
     if (environment == nil) { ret EINVAL; }
     var ready: [2]i32;
-    if (grouped != 0) {
+    if (mode != SPAWN_PLAIN) {
         if (ls.pipe(?ready[0]) < 0) { ret ls.fail_errno(); }
         var flags: i64 = set_fd_flags(ready[0], FD_CLOEXEC);
         if (flags >= 0) { flags = set_fd_flags(ready[1], FD_CLOEXEC); }
@@ -1421,16 +1503,17 @@ fun spawn_redirected_in_impl(pathname: *u8, argv: **u8, envp: Environment, cwd: 
     }
     val pid: i64 = fork();
     if (pid < 0) {
-        if (grouped != 0) {
+        if (mode != SPAWN_PLAIN) {
             close(ready[0]);
             close(ready[1]);
         }
         ret pid;
     }
     if (pid == 0) {
-        if (grouped != 0) {
+        if (mode != SPAWN_PLAIN) {
             var status: i64 = close(ready[0]);
-            if (status >= 0) { status = setpgid(0, 0); }
+            if (status >= 0 && mode == SPAWN_GROUPED)                     { status = setpgid(0, 0); }
+            if (status >= 0 && mode == SPAWN_DETACHED && ls.setsid() < 0) { status = ls.fail_errno(); }
             val sent:   i64 = group_handshake(ready[1], ?status, true);
             val closed: i64 = close(ready[1]);
             if (status < 0 || sent < 0 || closed < 0) { ls._exit(126); }
@@ -1445,7 +1528,7 @@ fun spawn_redirected_in_impl(pathname: *u8, argv: **u8, envp: Environment, cwd: 
         exec(pathname, argv, Environment.given{environment});
         ls._exit(127);
     }
-    if (grouped != 0) {
+    if (mode != SPAWN_PLAIN) {
         var failure: i64 = close(ready[1]);
         var status:  i64 = 0;
         if (failure >= 0) { failure = group_handshake(ready[0], ?status, false); }
@@ -1585,7 +1668,9 @@ pub fun cpu_count() i64 {
 
 # the running processor's instruction-set extensions
 #
-# x86_64 reads cpuid, which needs no OS. aarch64 asks sysctl for
+# x86_64 reads cpuid and xcr0, which need no OS, except that darwin saves avx-512
+# state only after a thread first uses it, so xcr0 leaves it out until then and
+# hw.optional.avx512f answers instead. aarch64 asks sysctl for
 # hw.optional.arm.FEAT_SHA256, FEAT_AES and FEAT_PMULL, each an int that is 0
 # or absent when the processor lacks it, as hw.activecpu is read above
 # ---
@@ -1594,6 +1679,7 @@ pub fun cpu_count() i64 {
 pub fun cpu_features(out: *cpu_features_.Features) i64 {
     $if ($mach.build.arch == $mach.arch.x86_64) {
         cpu_features_.probe(out);
+        out.avx512f = sysctl_flag("hw.optional.avx512f");
         ret 0;
     }
     $or ($mach.build.arch == $mach.arch.aarch64) {
@@ -1681,17 +1767,8 @@ pub fun set_thread_priority(level: u8) i64 {
     ret 0;
 }
 
-# get the current working directory
-#
-# this used to be an open(".") + fcntl(F_GETPATH) dance with a MAXPATHLEN
-# bounce buffer, because F_GETPATH carries no capacity: XNU writes up to
-# MAXPATHLEN bytes into the destination whatever the caller sized it, so the
-# result had to be caught in a large scratch and copied out only when it fit.
-#
-# getcwd(3) TAKES the capacity, so the callee honours `size` itself and a path
-# that does not fit comes back as ERANGE from libSystem rather than as an
-# overrun this function has to defend against afterwards. the scratch buffer,
-# the copy loop, and the F_GETPATH constant all go away with it (#409, #413).
+# get the current working directory, through getcwd(3), which honours `size` and
+# reports a path that does not fit as ERANGE
 # ---
 # buf:  destination buffer
 # size: buffer capacity in bytes, including room for the terminator
@@ -1699,6 +1776,35 @@ pub fun set_thread_priority(level: u8) i64 {
 pub fun getcwd(buf: *u8, size: usize) i64 {
     if (ls.getcwd(buf, size)::usize == 0) { ret ls.fail_errno(); }
     ret str_len(buf)::i64;
+}
+
+# get the absolute path of the running executable
+#
+# _NSGetExecutablePath gives the path dyld loaded the image by, which may be
+# relative or pass through symlinks, so realpath resolves it to the absolute
+# path with symlinks resolved that linux reports. realpath never writes more
+# than REALPATH_MAX, so both reads use buffers of that size and only the copy
+# out honours `size`, reporting a path that does not fit as ERANGE as getcwd
+# does. a loaded path past REALPATH_MAX, which realpath could not resolve, is
+# ENAMETOOLONG
+# ---
+# buf:  destination buffer
+# size: buffer capacity in bytes, including room for the terminator
+# ret:  length of the path, excluding the terminator, or negative errno
+pub fun executable_path(buf: *u8, size: usize) i64 {
+    var loaded:   [1024]u8;
+    var capacity: u32 = 1024;
+    if (ls.ns_get_executable_path(?loaded[0], ?capacity) != 0) { ret ENAMETOOLONG; }
+    var resolved: [1024]u8;
+    if (ls.realpath(?loaded[0], ?resolved[0])::usize == 0) { ret ls.fail_errno(); }
+    val length: usize = str_len(?resolved[0]);
+    if (length >= size) { ret ERANGE; }
+    var i: usize = 0;
+    for (i <= length) {
+        buf[i] = resolved[i];
+        i      = i + 1;
+    }
+    ret length::i64;
 }
 
 # libSystem migration tests
@@ -1938,8 +2044,8 @@ val WAIT_BUCKETS:        usize = 64;
 val PTHREAD_MUTEX_WORDS: usize = ls.PTHREAD_MUTEX_BYTES / 8;
 val PTHREAD_COND_WORDS:  usize = ls.PTHREAD_COND_BYTES / 8;
 
-var wait_mutexes: [512]u64; # WAIT_BUCKETS * PTHREAD_MUTEX_WORDS (64 * 8)
-var wait_conds:   [384]u64; # WAIT_BUCKETS * PTHREAD_COND_WORDS  (64 * 6)
+var wait_mutexes: [512]u64;  # WAIT_BUCKETS * PTHREAD_MUTEX_WORDS (64 * 8)
+var wait_conds:   [384]u64;  # WAIT_BUCKETS * PTHREAD_COND_WORDS  (64 * 6)
 
 # 0 = untouched, 1 = one thread is initializing, 2 = ready
 var wait_ready: i64 = 0;
@@ -2040,6 +2146,44 @@ pub fun thread_block() *os_shared.ThreadBlock {
     ret ls.pthread_getspecific(block_key)::usize::*os_shared.ThreadBlock;
 }
 
+# the key whose destructor runs the routine a thread was armed with: 0 =
+# untouched, 1 = one thread is creating it, 2 = ready, 3 = refused
+var exit_key_state: i64   = 0;
+var exit_key:       usize = 0;
+var exit_key_error: i64   = 0;
+
+# run f(arg) when the calling thread ends, through a pthread key destructor
+#
+# the key is made once, with the f of the first call as its destructor, so every
+# call in a process passes the same routine. libpthread runs it as the thread
+# exits, before its thread-local storage is torn down or after, in no stated
+# order, so f reaches its state through arg alone
+# ---
+# ret: 0 once armed, or the negated refusal of pthread_key_create or pthread_setspecific
+pub fun thread_exit_arm(f: os_shared.ExitRoutine, arg: ptr) i64 {
+    val state: i64 = atomic.load(?exit_key_state);
+    if (state != 2) {
+        if (state == 3) { ret exit_key_error; }
+        var expected: i64 = 0;
+        if (atomic.cas(?exit_key_state, ?expected, 1)) {
+            var key: usize = 0;
+            val rc:  i32   = ls.pthread_key_create(?key, f::usize);
+            if (rc != 0) {
+                exit_key_error = -(rc::i64);
+                atomic.store(?exit_key_state, 3);
+                ret exit_key_error;
+            }
+            exit_key = key;
+            atomic.store(?exit_key_state, 2);
+        }
+        for (atomic.load(?exit_key_state) == 1) { atomic.spin_hint(); }
+        if (atomic.load(?exit_key_state) == 3) { ret exit_key_error; }
+    }
+    val rc: i32 = ls.pthread_setspecific(exit_key, arg);
+    if (rc != 0) { ret -(rc::i64); }
+    ret 0;
+}
+
 # the calling thread's stack as libpthread records it
 fun thread_stack_live(low: *usize, high: *usize) {
     val self: usize = ls.pthread_self();
@@ -2074,8 +2218,10 @@ val S_THREAD_LOCAL_VARIABLES: u32 = 0x13;
 #
 # dyld sets each thread's block up from the image's template on first use and
 # frees it at thread exit without wiping it. the block is the value of the
-# pthread key in the image's first thread-local descriptor (thunk, key,
-# offset), and it spans the image's thread-local data and zero-fill sections
+# pthread key in the image's first thread-local descriptor, and it spans the
+# image's thread-local data and zero-fill sections. the key is the low half of
+# the descriptor's second word: current dyld packs the variable's offset into
+# the high half, older dyld leaves it zero
 # ---
 # size: receives the block's size
 # ret:  the block, or 0 where the image has no thread-locals or the thread
@@ -2116,7 +2262,7 @@ fun thread_tls_block(size: *usize) usize {
         i   = i + 1;
     }
     if (vars == 0 || high <= low) { ret 0; }
-    val key: usize = @((vars + slide + 8)::*usize);
+    val key: usize = (@((vars + slide + 8)::*u32))::usize;
     @size = high - low;
     ret ls.pthread_getspecific(key)::usize;
 }
@@ -2176,7 +2322,8 @@ fun abort_thread_start(thread: usize, start: *ThreadStart, failure: i64) i64 {
     ret failure;
 }
 
-# pthread entry with a parent-controlled setup gate
+# pthread entry with a parent-controlled setup gate, called by libpthread by the platform's convention
+#[convention("platform")]
 fun thread_entry(arg: ptr) usize {
     val start:       *ThreadStart = arg::usize::*ThreadStart;
     var block:       os_shared.ThreadBlock;
@@ -2267,8 +2414,7 @@ pub fun thread_spawn(
 
     var thread: usize = 0;
     if (rc == 0) {
-        val entry: fun(ptr) usize = thread_entry;
-        rc = ls.pthread_create(?thread, attr_ptr, entry::usize, start_mem);
+        rc = ls.pthread_create(?thread, attr_ptr, thread_entry::usize, start_mem);
     }
 
     if (rc != 0) {
@@ -2370,8 +2516,7 @@ test thread_start__native_setup_failure_aborts_before_user_entry {
     rc = ls.pthread_attr_setstacksize(attr_ptr, 2097152);
     var native: usize = 0;
     if (rc == 0) {
-        val entry: fun(ptr) usize = thread_entry;
-        rc = ls.pthread_create(?native, attr_ptr, entry::usize, start_mem);
+        rc = ls.pthread_create(?native, attr_ptr, thread_entry::usize, start_mem);
     }
     ls.pthread_attr_destroy(attr_ptr);
     if (rc != 0) {
@@ -2741,6 +2886,346 @@ pub fun io_queue_close(queue: *os_shared.IoQueue) i64 {
     queue.handle = (-1)::isize::usize;
     queue.wake   = 0;
     ret result;
+}
+
+# watching
+
+val EVFILT_VNODE: i16 = -4;
+val NOTE_DELETE:  u32 = 0x00000001;
+val NOTE_WRITE:   u32 = 0x00000002;
+val NOTE_EXTEND:  u32 = 0x00000004;
+val NOTE_ATTRIB:  u32 = 0x00000008;
+val NOTE_LINK:    u32 = 0x00000010;
+val NOTE_RENAME:  u32 = 0x00000020;
+val NOTE_REVOKE:  u32 = 0x00000040;
+
+# what was watched is no longer where it was: removed, renamed or revoked
+val WATCH_LEFT: u32 = NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE;
+# a directory's names changed
+val WATCH_DIRECTORY_NOTES: u32 = NOTE_WRITE | NOTE_EXTEND | NOTE_LINK | WATCH_LEFT;
+# a file was written or its status changed
+val WATCH_FILE_NOTES: u32 = NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_LINK | WATCH_LEFT;
+
+# the longest name a directory holds
+val WATCH_NAME_MAX: usize = 255;
+# the longest path the kernel takes, with its terminator
+val WATCH_PATH_MAX: usize = 1024;
+# the kernel events one read takes at once
+val WATCH_BATCH: usize = 8;
+
+# one watch, held by its caller at a fixed address from watch_add to watch_drop
+#
+# a directory's names are watched on a descriptor of the directory. a file is
+# watched on a descriptor of its own, which says it was written, and on one of
+# the directory that holds it, which says the name may hold another file now,
+# so the watch outlives a file replaced by a rename over it. the file is the
+# one its name leads to, through a symbolic link when the name is one
+# ---
+# next:   the slot added before this one
+# prev:   the slot added after it
+# port:   the watcher it is added to, nil when it is not added
+# kind:   WATCH_ENTRIES or WATCH_FILE
+# dir:    the watched directory, or the one that holds the file, -1 once it left
+# file:   for a file, its descriptor, -1 while its path names nothing
+# stamp:  the read pass that last reported it changed
+# length: the bytes of name
+# name:   for a file, its terminated name in its directory
+pub rec WatchSlot {
+    next:   *WatchSlot;
+    prev:   *WatchSlot;
+    port:   *WatchPort;
+    kind:   u32;
+    dir:    i32;
+    file:   i32;
+    stamp:  u32;
+    length: u32;
+    name:   [256]u8;
+}
+
+# a watcher: a kqueue of its own and the slots watching through it, held by
+# its caller at a fixed address from watch_open to watch_close
+# ---
+# head:  the slots added, newest first
+# fd:    the kqueue, -1 when closed
+# stamp: the read pass, so a slot is reported changed once in each
+pub rec WatchPort {
+    head:  *WatchSlot;
+    fd:    i32;
+    stamp: u32;
+}
+
+# open a watcher with no watches
+# ---
+# port: receives the watcher
+# ret:  0, or negative errno
+pub fun watch_open(port: *WatchPort) i64 {
+    if (port == nil) { ret EINVAL; }
+    port.head  = nil;
+    port.fd    = -1;
+    port.stamp = 0;
+    val kqueue: i32 = ls.kqueue();
+    if (kqueue == -1) { ret ls.fail_errno(); }
+    val current: i64 = fd_flags(kqueue);
+    if (current < 0) {
+        close(kqueue);
+        ret current;
+    }
+    val changed: i64 = set_fd_flags(kqueue, current::i32 | FD_CLOEXEC);
+    if (changed < 0) {
+        close(kqueue);
+        ret changed;
+    }
+    port.fd = kqueue;
+    ret 0;
+}
+
+# close the descriptors a slot watches through, which ends their filters
+fun watch_release(slot: *WatchSlot) {
+    if (slot.file >= 0) { close(slot.file); }
+    if (slot.dir >= 0)  { close(slot.dir); }
+    slot.file = -1;
+    slot.dir  = -1;
+}
+
+# close a watcher, ending every watch added to it. a watcher already closed is 0
+# ---
+# ret: 0, EINVAL for nil, or negative errno
+pub fun watch_close(port: *WatchPort) i64 {
+    if (port == nil) { ret EINVAL; }
+    var slot: *WatchSlot = port.head;
+    for (slot != nil) {
+        val next: *WatchSlot = slot.next;
+        watch_release(slot);
+        slot.next = nil;
+        slot.prev = nil;
+        slot.port = nil;
+        slot      = next;
+    }
+    port.head = nil;
+    if (port.fd < 0) { ret 0; }
+    val closed: i64 = close(port.fd);
+    port.fd = -1;
+    ret closed;
+}
+
+# what a wait can watch beside others: readable once a notice can be read
+pub fun watch_waitable(port: *WatchPort) os_shared.Waitable {
+    ret os_shared.Waitable{native: port.fd::isize::usize};
+}
+
+# have queue's wait return once the watcher has a notice to read. the queue
+# reports it once: a call for a watcher already attending arms it again, and
+# reports at once when a notice is waiting
+# ---
+# context: the nonzero context the queue's event carries
+# ret:     0, or negative errno
+pub fun watch_attend(port: *WatchPort, queue: *os_shared.IoQueue, context: u64) i64 {
+    if (port == nil || port.fd < 0) { ret EINVAL; }
+    ret io_queue_watch(queue, port.fd::usize, context, IO_EVENT_READ);
+}
+
+# take the watcher off a queue watch_attend put it on
+# ---
+# ret: 0, also when it was not attending, or negative errno
+pub fun watch_leave(port: *WatchPort, queue: *os_shared.IoQueue) i64 {
+    if (port == nil || port.fd < 0) { ret EINVAL; }
+    ret io_queue_unwatch(queue, port.fd::usize);
+}
+
+# have the watcher's kqueue report notes of a descriptor to its slot
+fun watch_filter(port: *WatchPort, fd: i32, slot: *WatchSlot, notes: u32) i64 {
+    var change: ls.Kevent;
+    native_kevent(?change, fd::usize, EVFILT_VNODE, EV_ADD | EV_CLEAR, notes, slot::usize::u64);
+    if (ls.kevent(port.fd, ?change, 1, nil, 0, nil) == -1) { ret ls.fail_errno(); }
+    ret 0;
+}
+
+# have a file's slot watch the file its name leads to now
+# ---
+# ret: whether that is another file than it watched, or none where one was
+fun watch_follow(port: *WatchPort, slot: *WatchSlot) bool {
+    var now:   stat_t;
+    val there: bool = stat_path(slot.dir, ?slot.name[0], ?now, 0) == 0;
+    if (slot.file >= 0) {
+        var held: stat_t;
+        if (there && stat(slot.file, ?held) == 0 && held.st_dev == now.st_dev && held.st_ino == now.st_ino) { ret false; }
+        close(slot.file);
+        slot.file = -1;
+    }
+    or (!there) {
+        ret false;
+    }
+    if (!there) { ret true; }
+    # a file that cannot be opened stays unwatched, and is tried again when its directory next changes
+    val opened: i64 = open(slot.dir, ?slot.name[0], O_EVTONLY | O_CLOEXEC, 0);
+    if (opened < 0) { ret true; }
+    if (watch_filter(port, opened::i32, slot, WATCH_FILE_NOTES) < 0) {
+        close(opened::i32);
+        ret true;
+    }
+    slot.file = opened::i32;
+    ret true;
+}
+
+# watch what path names against dirfd, as kind says. a file need not exist,
+# its directory must
+# ---
+# slot: receives the watch, and stays where it is until watch_drop
+# kind: WATCH_ENTRIES for a directory's names, WATCH_FILE for a file by its path
+# ret:  0, or negative errno, which leaves the slot not added
+pub fun watch_add(port: *WatchPort, slot: *WatchSlot, dirfd: i32, path: *u8, kind: u32) i64 {
+    if (port == nil || slot == nil || path == nil || path[0] == 0) { ret EINVAL; }
+    if (port.fd < 0)                                               { ret EBADF; }
+    val length: usize = str_len(path::str);
+    var held:   usize = length;
+    slot.length  = 0;
+    slot.name[0] = 0;
+    if (kind == os_shared.WATCH_FILE) {
+        for (held > 0 && path[held - 1] != '/') { held = held - 1; }
+        val named: usize = length - held;
+        if (named == 0)                                                                 { ret EINVAL; }
+        if (named > WATCH_NAME_MAX)                                                     { ret ENAMETOOLONG; }
+        if (path[held] == '.' && (named == 1 || (named == 2 && path[held + 1] == '.'))) { ret EINVAL; }
+        var i: usize = 0;
+        for (i < named) {
+            slot.name[i] = path[held + i];
+            i            = i + 1;
+        }
+        slot.name[named] = 0;
+        slot.length      = named::u32;
+    }
+    or (kind != os_shared.WATCH_ENTRIES) {
+        ret EINVAL;
+    }
+    if (held >= WATCH_PATH_MAX) { ret ENAMETOOLONG; }
+    var target: [WATCH_PATH_MAX]u8;
+    var at:     usize = 0;
+    for (at < held) {
+        target[at] = path[at];
+        at         = at + 1;
+    }
+    if (held == 0) {
+        target[0] = '.';
+        at        = 1;
+    }
+    target[at] = 0;
+    val dir: i64 = open(dirfd, ?target[0], O_EVTONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (dir < 0) { ret dir; }
+    val filtered: i64 = watch_filter(port, dir::i32, slot, WATCH_DIRECTORY_NOTES);
+    if (filtered < 0) {
+        close(dir::i32);
+        ret filtered;
+    }
+    slot.kind  = kind;
+    slot.dir   = dir::i32;
+    slot.file  = -1;
+    slot.stamp = 0;
+    # the directory is watched first, so a file made from here on is seen
+    if (kind == os_shared.WATCH_FILE) { watch_follow(port, slot); }
+    slot.port = port;
+    slot.prev = nil;
+    slot.next = port.head;
+    if (port.head != nil) { port.head.prev = slot; }
+    port.head = slot;
+    ret 0;
+}
+
+# end a watch, whose slot its caller may then release. notices already read
+# for it are the caller's to discard
+# ---
+# ret: 0, or EINVAL for a slot not added to port
+pub fun watch_drop(port: *WatchPort, slot: *WatchSlot) i64 {
+    if (port == nil || slot == nil || slot.port != port) { ret EINVAL; }
+    if (slot.prev != nil)                                { slot.prev.next = slot.next; }
+    or                                                   { port.head = slot.next; }
+    if (slot.next != nil)                                { slot.next.prev = slot.prev; }
+    slot.next = nil;
+    slot.prev = nil;
+    slot.port = nil;
+    watch_release(slot);
+    ret 0;
+}
+
+# WATCH_CHANGED for a slot not yet reported in this pass, 0 for one that was
+fun watch_changed(port: *WatchPort, slot: *WatchSlot) u32 {
+    if (slot.stamp == port.stamp) { ret 0; }
+    slot.stamp = port.stamp;
+    ret os_shared.WATCH_CHANGED;
+}
+
+# the notice one kernel event is for its slot, 0 for none
+# ---
+# ident: the descriptor the event is of
+# notes: what happened to it
+fun watch_judge(port: *WatchPort, slot: *WatchSlot, ident: i32, notes: u32) u32 {
+    if (ident < 0) { ret 0; }
+    if (ident == slot.dir) {
+        if ((notes & WATCH_LEFT) != 0) {
+            watch_release(slot);
+            ret os_shared.WATCH_GONE;
+        }
+        if (slot.kind == os_shared.WATCH_ENTRIES) { ret watch_changed(port, slot); }
+        # a name changed in the file's directory: the file's, if another file holds it now
+        if (!watch_follow(port, slot)) { ret 0; }
+        ret watch_changed(port, slot);
+    }
+    if (ident == slot.file) {
+        # the name lost this file: watch what holds it now
+        if ((notes & WATCH_LEFT) != 0) { watch_follow(port, slot); }
+        ret watch_changed(port, slot);
+    }
+    # a descriptor the slot closed earlier in this read
+    ret 0;
+}
+
+# read the notices waiting, without waiting for one. a slot is reported
+# changed once in a call however often its subject changed
+# ---
+# out:      receives the notices
+# capacity: the notices out holds, at least one
+# ret:      the notices written, 0 when none is waiting, or negative errno
+pub fun watch_read(port: *WatchPort, out: *os_shared.WatchNotice, capacity: usize) i64 {
+    if (port == nil || out == nil || capacity == 0) { ret EINVAL; }
+    if (port.fd < 0)                                { ret EBADF; }
+    port.stamp = port.stamp + 1;
+    if (port.stamp == 0) {
+        # the count came round: no slot may read as reported in this pass
+        var slot: *WatchSlot = port.head;
+        for (slot != nil) {
+            slot.stamp = 0;
+            slot       = slot.next;
+        }
+        port.stamp = 1;
+    }
+    var count: usize = 0;
+    for (count < capacity) {
+        var events: [WATCH_BATCH]ls.Kevent;
+        var want:   usize = capacity - count;
+        if (want > WATCH_BATCH) { want = WATCH_BATCH; }
+        var none: os_shared.Timespec;
+        none.sec  = 0;
+        none.nsec = 0;
+        val got: i32 = ls.kevent(port.fd, nil, 0, ?events[0], want::i32, ?none);
+        if (got == -1) {
+            val error: i64 = ls.fail_errno();
+            if (error == EINTR) { cnt; }
+            if (count > 0)      { brk; }
+            ret error;
+        }
+        if (got == 0) { brk; }
+        var i: usize = 0;
+        for (i < got::usize) {
+            val slot: *WatchSlot = events[i].udata::*WatchSlot;
+            val kind: u32        = watch_judge(port, slot, events[i].ident::isize::i32, events[i].fflags);
+            if (kind != 0) {
+                out[count].slot = slot::ptr;
+                out[count].kind = kind;
+                count           = count + 1;
+            }
+            i = i + 1;
+        }
+    }
+    ret count::i64;
 }
 
 # pthread migration tests

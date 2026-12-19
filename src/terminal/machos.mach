@@ -87,6 +87,93 @@ pub fun enable_raw() terr.Operation {
     ret terr.Operation.ok{};
 }
 
+pub fun enable_raw_full() terr.Operation {
+    if (_raw_active) { ret terr.Operation.ok{}; }
+    val got: i64 = tcgetattr(sys.STDIN_FD, ?_saved);
+    if (got < 0) { ret terr.Operation.err{terr.TermError.native{os.error(got, io_error.OP_OPTION)}}; }
+    var raw: Termios = _saved;
+    raw.lflag = (raw.lflag & ~(ISIG | ICANON | ECHO)) | NOWAIT;
+    val set: i64 = tcsetattr(sys.STDIN_FD, ?raw);
+    if (set < 0) { ret terr.Operation.err{terr.TermError.native{os.error(set, io_error.OP_OPTION)}}; }
+    _raw_active = true;
+    ret terr.Operation.ok{};
+}
+
+pub fun stdin_is_terminal() bool {
+    ret is_terminal(sys.STDIN_FD::isize::usize);
+}
+
+pub fun stdout_is_terminal() bool {
+    ret is_terminal(sys.STDOUT_FD::isize::usize);
+}
+
+pub fun enable_vt_output() terr.Operation { ret terr.Operation.ok{}; }
+pub fun disable_vt_output() terr.Operation { ret terr.Operation.ok{}; }
+
+pub fun read_input(buf: *u8, cap: usize) terr.Transfer {
+    if (cap == 0) { ret terr.Transfer.ok{0}; }
+    val n: i64 = sys.read(sys.STDIN_FD, buf, cap);
+    if (n == sys.EAGAIN) { ret terr.Transfer.ok{0}; }
+    if (n < 0) { ret terr.Transfer.err{terr.TermError.native{os.error(n, io_error.OP_READ)}}; }
+    ret terr.Transfer.ok{n::usize};
+}
+
+pub fun write_output(buf: *u8, n: usize) terr.Transfer {
+    var done: usize = 0;
+    for (done < n) {
+        val w: i64 = sys.write(sys.STDOUT_FD, ?buf[done], n - done);
+        if (w == sys.EINTR) { cnt; }
+        if (w < 0) { ret terr.Transfer.err{terr.TermError.native{os.error(w, io_error.OP_WRITE)}}; }
+        if (w == 0) { ret terr.Transfer.err{terr.TermError.native{os.error(sys.EIO, io_error.OP_WRITE)}}; }
+        done = done + w::usize;
+    }
+    ret terr.Transfer.ok{n};
+}
+
+val SYS_POSIX_SIGNAL: usize = 110;
+val POSIX_POLL: usize = 16;
+val EV_READ: u64 = 1;
+
+rec PollRecord {
+    fd: u64;
+    events: u64;
+    revents: u64;
+}
+
+rec Timespec {
+    sec: u64;
+    nsec: u64;
+}
+
+pub fun wait_input(timeout_ms: i64) terr.Ready {
+    ret wait_fds(-1, timeout_ms);
+}
+
+pub fun wait_input_with(wake: os.Waitable, timeout_ms: i64) terr.Ready {
+    ret wait_fds(wake.native::i64, timeout_ms);
+}
+
+fun wait_fds(wake: i64, timeout_ms: i64) terr.Ready {
+    var records: [2]PollRecord;
+    records[0] = PollRecord{fd: sys.STDIN_FD::isize::u64, events: EV_READ, revents: 0};
+    records[1] = PollRecord{fd: wake::u64, events: EV_READ, revents: 0};
+    var count: usize = 1;
+    if (wake >= 0) { count = 2; }
+    var ts: Timespec;
+    var timeout_ptr: usize = 0;
+    if (timeout_ms >= 0) {
+        ts.sec = (timeout_ms / 1000)::u64;
+        ts.nsec = ((timeout_ms % 1000) * 1000000)::u64;
+        timeout_ptr = (?ts)::usize;
+    }
+    val r: i64 = sys.syscall5(SYS_POSIX_SIGNAL, POSIX_POLL, (?records[0])::usize, count, timeout_ptr, 0);
+    if (r == sys.EINTR || r == 0) { ret terr.Ready.ok{false}; }
+    if (r < 0) { ret terr.Ready.err{terr.TermError.native{os.error(r, io_error.OP_WAIT)}}; }
+    if ((records[0].revents & EV_READ) != 0) { ret terr.Ready.ok{true}; }
+    if (records[0].revents != 0) { ret terr.Ready.err{terr.TermError.native{os.error(sys.EIO, io_error.OP_WAIT)}}; }
+    ret terr.Ready.ok{false};
+}
+
 # restore what enable_raw saw; a no-op when raw mode is not active
 # ---
 # ret: ok, or the native refusal; raw mode stays active after a refusal

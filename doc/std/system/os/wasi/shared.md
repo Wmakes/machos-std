@@ -17,7 +17,10 @@ Source: [`src/system/os/wasi/shared.mach`](../../../../../src/system/os/wasi/sha
 | :--- | :--- |
 | [`code`](#code) | the contract's code for what the host returned |
 | [`error_message`](#error_message) | the native text for a negative code |
+| [`grow`](#grow) | grow pages in place, since linear memory never moves a byte |
 | [`deallocate`](#deallocate) | keep pages for the next allocate, merged with their neighbours |
+| [`reserve`](#reserve) | linear memory has no reservation, so the whole range is taken zero filled now and commit has nothing left to do |
+| [`commit`](#commit) | every page reserve returned is already usable |
 | [`map_alignment`](#map_alignment) | the alignment map_file requires of an offset, the wasm page size |
 | [`map_secret`](#map_secret) | storage for span bytes between two pages, which cannot be guarded or locked here |
 | [`protect`](#protect) | linear memory has one protection, every page readable and writable |
@@ -25,124 +28,7 @@ Source: [`src/system/os/wasi/shared.mach`](../../../../../src/system/os/wasi/sha
 | [`unlock`](#unlock) | linear memory cannot be locked, so unlocking a region always fails |
 | [`advise`](#advise) | linear memory takes no access advice, so advising always fails |
 
-| Constants | |
-| :--- | :--- |
-| [`separator`](#constants), [`STDIN_FD`](#constants), [`STDOUT_FD`](#constants), [`STDERR_FD`](#constants), [`O_RDONLY`](#constants), [`O_WRONLY`](#constants), [`O_RDWR`](#constants), [`O_CREAT`](#constants), [`O_EXCL`](#constants), [`O_TRUNC`](#constants), [`O_APPEND`](#constants), [`O_NONBLOCK`](#constants), [`O_DIRECTORY`](#constants), [`O_NOFOLLOW`](#constants) | |
-| [`AT_FDCWD`](#constants) | the preview has no working directory, so this names the root the preopens hang off |
-| [`AT_SYMLINK_NOFOLLOW`](#constants), [`AT_REMOVEDIR`](#constants), [`LOCK_SH`](#constants), [`LOCK_EX`](#constants), [`LOCK_NB`](#constants), [`LOCK_UN`](#constants), [`S_IFMT`](#constants), [`S_IFDIR`](#constants), [`S_IFREG`](#constants), [`S_IFLNK`](#constants), [`WNOHANG`](#constants), [`WUNTRACED`](#constants), [`WCONTINUED`](#constants), [`CLOCK_REALTIME`](#constants), [`CLOCK_MONOTONIC`](#constants), [`E2BIG`](#constants), [`EACCES`](#constants), [`EADDRINUSE`](#constants), [`EAGAIN`](#constants), [`EBADF`](#constants), [`EBUSY`](#constants), [`ECANCELED`](#constants), [`ECHILD`](#constants), [`ECONNABORTED`](#constants), [`ECONNREFUSED`](#constants), [`ECONNRESET`](#constants), [`EEXIST`](#constants), [`EFAULT`](#constants), [`EHOSTUNREACH`](#constants), [`EINTR`](#constants), [`EINVAL`](#constants), [`EIO`](#constants), [`EISDIR`](#constants), [`ELOOP`](#constants), [`EMFILE`](#constants), [`ENAMETOOLONG`](#constants), [`ENETUNREACH`](#constants), [`ENFILE`](#constants), [`ENODEV`](#constants), [`ENOENT`](#constants), [`ENOMEM`](#constants), [`ENOSPC`](#constants), [`ENOSYS`](#constants), [`ENOTCONN`](#constants), [`ENOTDIR`](#constants), [`ENOTEMPTY`](#constants), [`ENOTSUP`](#constants), [`ENXIO`](#constants), [`EPERM`](#constants), [`EPIPE`](#constants), [`ERANGE`](#constants), [`EROFS`](#constants), [`ESRCH`](#constants), [`ETIMEDOUT`](#constants), [`ETXTBSY`](#constants), [`ENOTCAPABLE`](#constants) | |
-
-| Forwards | |
-| :--- | :--- |
-| [`allocate`](#allocate), [`reallocate`](#reallocate), [`page_size`](#page_size), [`heap_region_base`](#heap_region_base), [`heap_region_extend`](#heap_region_extend) | |
-
 ---
-
-## Functions
-
-### code
-
-```mach
-pub fun code(errno: i32) i64
-```
-
-the contract's code for what the host returned
-
-| Parameter | |
-| :--- | :--- |
-| `errno` | the host's errno, zero for success |
-| **returns** | zero, or the negative native code |
-
-### error_message
-
-```mach
-pub fun error_message(code: i64) str
-```
-
-the native text for a negative code
-
-### deallocate
-
-```mach
-pub fun deallocate(p: ptr, size: usize) i64
-```
-
-keep pages for the next allocate, merged with their neighbours
-
-| Parameter | |
-| :--- | :--- |
-| `p` | the pages, on a page boundary |
-| `size` | their size in bytes |
-| **returns** | 0, or EINVAL for an address off a page |
-
-### map_alignment
-
-```mach
-pub fun map_alignment() usize
-```
-
-the alignment map_file requires of an offset, the wasm page size
-
-### map_secret
-
-```mach
-pub fun map_secret(span: usize, page: usize, data: *ptr, locking: *bool) i64
-```
-
-storage for span bytes between two pages, which cannot be guarded or locked
-here. the storage comes from allocate, so it is zero filled and has no typed
-alias: std.system.os.secret welds it to its type as every host's mapping is
-
-| Parameter | |
-| :--- | :--- |
-| `span` | usable bytes, whole pages of the caller's |
-| `page` | the caller's page, which divides the wasm page |
-| `data` | receives the usable bytes, one page past the start |
-| `locking` | left false, since no step here locks |
-| **returns** | 0, or ENOMEM |
-
-### protect
-
-```mach
-pub fun protect(p: ptr, size: usize, prot: u32) i64
-```
-
-linear memory has one protection, every page readable and writable
-
-### lock
-
-```mach
-pub fun lock(p: ptr, size: usize) i64
-```
-
-linear memory cannot be locked, so locking a region always fails
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | ENOTSUP |
-
-### unlock
-
-```mach
-pub fun unlock(p: ptr, size: usize) i64
-```
-
-linear memory cannot be locked, so unlocking a region always fails
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | ENOTSUP |
-
-### advise
-
-```mach
-pub fun advise(p: ptr, size: usize, advice: u32) i64
-```
-
-linear memory takes no access advice, so advising always fails
-
-| Parameter | |
-| :--- | :--- |
-| **returns** | ENOTSUP |
 
 ## Constants
 
@@ -220,59 +106,162 @@ linear memory takes no access advice, so advising always fails
 | `ETXTBSY` | `i64` | `-74` |  |
 | `ENOTCAPABLE` | `i64` | `-76` |  |
 
+## Functions
+
+### code
+
+```mach
+pub fun code(errno: i32) i64
+```
+
+the contract's code for what the host returned
+
+| Parameter | |
+| :--- | :--- |
+| `errno` | the host's errno, zero for success |
+| **returns** | zero, or the negative native code |
+
+### error_message
+
+```mach
+pub fun error_message(code: i64) str
+```
+
+the native text for a negative code
+
+### grow
+
+```mach
+pub fun grow(p: ptr, size: usize, new_size: usize, align: usize) ptr
+```
+
+grow pages in place, since linear memory never moves a byte
+
+| Parameter | |
+| :--- | :--- |
+| `p` | the pages |
+| `size` | their size |
+| `new_size` | the size wanted |
+| `align` | the alignment a moved start would keep, unused |
+| **returns** | p when grown, or nil with the pages untouched |
+
+### deallocate
+
+```mach
+pub fun deallocate(p: ptr, size: usize) i64
+```
+
+keep pages for the next allocate, merged with their neighbours
+
+| Parameter | |
+| :--- | :--- |
+| `p` | the pages, on a page boundary |
+| `size` | their size in bytes |
+| **returns** | 0, or EINVAL for an address off a page |
+
+### reserve
+
+```mach
+pub fun reserve(size: usize) ptr
+```
+
+linear memory has no reservation, so the whole range is taken zero filled
+now and commit has nothing left to do
+
+| Parameter | |
+| :--- | :--- |
+| `size` | bytes wanted |
+| **returns** | the pages, released with deallocate, or nil when memory is exhausted |
+
+### commit
+
+```mach
+pub fun commit(p: ptr, size: usize) i64
+```
+
+every page reserve returned is already usable
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | always 0 |
+
+### map_alignment
+
+```mach
+pub fun map_alignment() usize
+```
+
+the alignment map_file requires of an offset, the wasm page size
+
+### map_secret
+
+```mach
+pub fun map_secret(span: usize, page: usize, data: *ptr, locking: *bool) i64
+```
+
+storage for span bytes between two pages, which cannot be guarded or locked
+here. the storage comes from allocate, so it is zero filled and has no typed
+alias: std.system.os.secret welds it to its type as every host's mapping is
+
+| Parameter | |
+| :--- | :--- |
+| `span` | usable bytes, whole pages of the caller's |
+| `page` | the caller's page, which divides the wasm page |
+| `data` | receives the usable bytes, one page past the start |
+| `locking` | left false, since no step here locks |
+| **returns** | 0, or ENOMEM |
+
+### protect
+
+```mach
+pub fun protect(p: ptr, size: usize, prot: u32) i64
+```
+
+linear memory has one protection, every page readable and writable
+
+### lock
+
+```mach
+pub fun lock(p: ptr, size: usize) i64
+```
+
+linear memory cannot be locked, so locking a region always fails
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | ENOTSUP |
+
+### unlock
+
+```mach
+pub fun unlock(p: ptr, size: usize) i64
+```
+
+linear memory cannot be locked, so unlocking a region always fails
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | ENOTSUP |
+
+### advise
+
+```mach
+pub fun advise(p: ptr, size: usize, advice: u32) i64
+```
+
+linear memory takes no access advice, so advising always fails
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | ENOTSUP |
+
 ## Forwards
 
-### allocate
-
-Forwards [`std.memory.linear.allocate`](../../../memory/linear.md#allocate).
-
-```mach
-pub fun allocate(size: usize) ptr
-```
-
-whole zero-filled pages, kept ones first
-
-### reallocate
-
-Forwards [`std.memory.linear.reallocate`](../../../memory/linear.md#reallocate).
-
-```mach
-pub fun reallocate(p: ptr, old_size: usize, new_size: usize) ptr
-```
-
-resize a page allocation, in place when its pages still hold it
-
-### page_size
-
-Forwards [`std.memory.linear.page_size`](../../../memory/linear.md#page_size).
-
-```mach
-pub fun page_size() usize
-```
-
-the wasm page size, 64 KiB, which every allocation here is counted in
-
-### heap_region_base
-
-Forwards [`std.memory.linear.heap_region_base`](../../../memory/linear.md#heap_region_base).
-
-```mach
-pub fun heap_region_base() usize
-```
-
-the first address past what has been handed out
-
-### heap_region_extend
-
-Forwards [`std.memory.linear.heap_region_extend`](../../../memory/linear.md#heap_region_extend).
-
-```mach
-pub fun heap_region_extend(addr: usize) usize
-```
-
-move the region's end up to addr
-
-the region is contiguous: it takes kept pages that start where it ends, then
-new memory once it reaches the end of linear memory, so it stops growing
-while pages `allocate` handed out lie past it
+| Name | Kind | From | |
+| :--- | :--- | :--- | :--- |
+| `allocate` | `fun` | [`std.memory.linear.allocate`](../../../memory/linear.md#allocate) | whole zero-filled pages, kept ones first |
+| `reallocate` | `fun` | [`std.memory.linear.reallocate`](../../../memory/linear.md#reallocate) | resize a page allocation, in place when its pages still hold it |
+| `page_size` | `fun` | [`std.memory.linear.page_size`](../../../memory/linear.md#page_size) | the wasm page size, 64 KiB, which every allocation here is counted in |
+| `heap_region_base` | `fun` | [`std.memory.linear.heap_region_base`](../../../memory/linear.md#heap_region_base) | the first address past what has been handed out |
+| `heap_region_extend` | `fun` | [`std.memory.linear.heap_region_extend`](../../../memory/linear.md#heap_region_extend) | move the region's end up to addr |
 

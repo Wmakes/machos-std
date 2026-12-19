@@ -175,6 +175,7 @@ pub ext fun closedir(stream: DirectoryStream) i32;
 # caller, so it is reported as EINVAL rather than silently swallowed.
 # ---
 # ret: the negated errno, always < 0
+#[cold]
 pub fun fail_errno() i64 {
     val e: i32 = errno();
     if (e == 0) { ret -22; }
@@ -455,6 +456,43 @@ pub ext fun faccessat(dirfd: i32, path: *u8, mode: i32, flags: i32) i32;
 #[library("libsystem")]
 pub ext fun getcwd(buf: *u8, size: usize) *u8;
 
+# the path the running executable was loaded by, as dyld recorded it: it may be
+# relative or pass through symlinks
+# ---
+# buf:     destination buffer
+# bufsize: its capacity in bytes, the terminator included; set to the capacity
+#          needed when it is too small
+# ret:     0, or -1 when the path does not fit
+#[library("libsystem")]
+#[symbol("_NSGetExecutablePath")]
+pub ext fun ns_get_executable_path(buf: *u8, bufsize: *u32) i32;
+
+# the most bytes realpath writes, the terminator included (PATH_MAX)
+pub val REALPATH_MAX: usize = 1024;
+
+# realpath carries the `$DARWIN_EXTSN` suffix on x86_64 only, where the plain
+# name is the legacy variant, as the stat family carries `$INODE64`; see the
+# module header
+$if ($mach.build.arch == $mach.arch.x86_64) {
+    # the absolute path a path names, every symlink, `.` and `..` resolved
+    # ---
+    # path:     null-terminated path
+    # resolved: receives the result, REALPATH_MAX bytes
+    # ret:      resolved, or nil with errno set
+    #[library("libsystem")]
+    #[symbol("realpath$DARWIN_EXTSN")]
+    pub ext fun realpath(path: *u8, resolved: *u8) *u8;
+}
+$or {
+    # the absolute path a path names, every symlink, `.` and `..` resolved
+    # ---
+    # path:     null-terminated path
+    # resolved: receives the result, REALPATH_MAX bytes
+    # ret:      resolved, or nil with errno set
+    #[library("libsystem")]
+    pub ext fun realpath(path: *u8, resolved: *u8) *u8;
+}
+
 # create a unidirectional pipe
 # ---
 # fds: receives two descriptors, fds[0] the read end and fds[1] the write end
@@ -659,6 +697,63 @@ pub val ICANON:    u64   = 0x0100;
 pub val ECHO:      u64   = 0x0008;
 pub val VMIN:      usize = 16;
 pub val VTIME:     usize = 17;
+
+# the rest of the termios bits cfmakeraw clears, from darwin sys/termios.h
+pub val IGNBRK: u64 = 0x0001;
+pub val BRKINT: u64 = 0x0002;
+pub val PARMRK: u64 = 0x0008;
+pub val ISTRIP: u64 = 0x0020;
+pub val INLCR:  u64 = 0x0040;
+pub val IGNCR:  u64 = 0x0080;
+pub val ICRNL:  u64 = 0x0100;
+pub val IXON:   u64 = 0x0200;
+pub val CSIZE:  u64 = 0x0300;
+pub val CS8:    u64 = 0x0300;
+pub val PARENB: u64 = 0x1000;
+pub val ECHONL: u64 = 0x0010;
+pub val ISIG:   u64 = 0x0080;
+pub val IEXTEN: u64 = 0x0400;
+
+# darwin's struct winsize: rows and columns in cells, then pixels, 8 bytes
+pub rec Winsize {
+    rows:   u16;
+    cols:   u16;
+    xpixel: u16;
+    ypixel: u16;
+}
+
+# the window-size request, _IOR('t', 104, struct winsize)
+pub val TIOCGWINSZ: u64 = 0x40087468;
+
+# control a device
+# ---
+# fd:      the descriptor
+# request: the request, such as TIOCGWINSZ
+# ret:     0 or a request-defined value, or -1 with errno set
+#[library("libsystem")]
+pub ext fun ioctl(fd: i32, request: u64, ...) i32;
+
+# darwin's struct pollfd, 8 bytes
+pub rec PollFd {
+    fd:      i32;
+    events:  i16;
+    revents: i16;
+}
+
+pub val POLLIN:   i16 = 0x0001;
+pub val POLLOUT:  i16 = 0x0004;
+pub val POLLERR:  i16 = 0x0008;
+pub val POLLHUP:  i16 = 0x0010;
+pub val POLLNVAL: i16 = 0x0020;
+
+# wait for descriptors to become ready
+# ---
+# fds:     the descriptors and the events to wait for
+# count:   how many descriptors
+# timeout: milliseconds to wait at most, -1 for no limit
+# ret:     how many descriptors are ready, 0 on timeout, or -1 with errno set
+#[library("libsystem")]
+pub ext fun poll(fds: *PollFd, count: u32, timeout: i32) i32;
 
 # read a terminal's settings
 # ---
@@ -868,7 +963,8 @@ pub ext fun pthread_get_stackaddr_np(thread: usize) ptr;
 #[library("libsystem")]
 pub ext fun pthread_get_stacksize_np(thread: usize) usize;
 
-# a pthread_key_t is an unsigned long on darwin. std's key has no destructor
+# a pthread_key_t is an unsigned long on darwin. the destructor is the address of a
+# routine libpthread runs with a thread's value as it ends, or 0 for none
 #[library("libsystem")]
 pub ext fun pthread_key_create(key: *usize, destructor: usize) i32;
 
@@ -1052,7 +1148,7 @@ pub ext fun fchmodat(dirfd: i32, name: *u8, mode: u32, flags: i32) i32;
 # ## the child side, and which calls it may make
 #
 # only the forking thread exists in the child. everything the child calls
-# before `execve` is on the async-signal-safe list - `setpgid`, `dup2`,
+# before `execve` is on the async-signal-safe list - `setpgid`, `setsid`, `dup2`,
 # `chdir`, `close`, `write`, `execve`, `_exit` - with one exception: the
 # `getrlimit` behind the descriptor sweep is a plain trap wrapper in libSystem
 # that takes no lock, and is called there for the same reason it always was.
@@ -1158,6 +1254,20 @@ pub ext fun setpgid(pid: i32, pgid: i32) i32;
 # ret: the group id, or -1 with errno set
 #[library("libsystem")]
 pub ext fun getpgid(pid: i32) i32;
+
+# make the caller the leader of a new session and process group, with no
+# controlling terminal
+# ---
+# ret: the new session id, or -1 with errno set
+#[library("libsystem")]
+pub ext fun setsid() i32;
+
+# the session of a process
+# ---
+# pid: the process, or 0 for the caller
+# ret: the session id, or -1 with errno set
+#[library("libsystem")]
+pub ext fun getsid(pid: i32) i32;
 
 # make to name what from names, closing what to named before
 # ---
