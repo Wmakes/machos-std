@@ -16,6 +16,7 @@
 use std.runtime.native.view;
 use os:        std.system.os.machos;
 use os_shared: std.system.os.shared;
+use thread:    std.sync.thread;
 use std.system.panic.panic;
 use std.types.size.usize;
 
@@ -38,6 +39,7 @@ fun _rt_init() {
     if (os.thread_block_enter(block) < 0) {
         panic("std.runtime: the main thread's block could not be installed\n");
     }
+    thread.capture_main();
 }
 
 #[naked]

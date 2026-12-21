@@ -88,6 +88,7 @@ val SYS_THREAD_NAME:              usize = 97;
 val SYS_AFFINITY:                 usize = 98;
 val SYS_STACK_BOUNDS:             usize = 99;
 val SYS_READDIR_LONG:             usize = 100;
+val SYS_EXEPATH:                  usize = 116;
 
 # MachOS's own socket options (SETSOCKOPT takes the value itself)
 val MACHOS_SO_RCVTIMEO:  usize = 1;
@@ -437,11 +438,11 @@ pub fun grow(p: ptr, size: usize, new_size: usize, align: usize) ptr {
 }
 
 pub fun executable_path(buf: *u8, size: usize) i64 {
-    ret ENOTSUP;
+    ret syscall2(SYS_EXEPATH, buf::usize, size);
 }
 
 pub fun executable_path_native(buf: *u8, size: usize) i64 {
-    ret ENOTSUP;
+    ret executable_path(buf, size);
 }
 
 pub fun thread_exit_arm(f: os_shared.ExitRoutine, arg: ptr) i64 {
@@ -979,7 +980,7 @@ fun pack(list: **u8, out: *u8, cap: usize) i64 {
 # redirect: whether stdin, stdout and stderr replace the inherited handles
 # grouped:  whether it leads a new process group
 # ret:      the child's pid, or a negative native code
-fun spawn_with(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8, redirect: bool, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, grouped: bool) i64 {
+fun spawn_with(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8, redirect: bool, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, grouped: bool, detached: bool) i64 {
     if (pathname == nil) { ret EFAULT; }
     if (sel envp.given) {
         if (envp.given == nil) { ret EINVAL; }
@@ -997,6 +998,7 @@ fun spawn_with(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8,
     }
     how.group = 0;
     if (grouped) { how.group = 0xFFFFFFFFFFFFFFFF; }
+    if (detached) { how.group = 0xFFFFFFFFFFFFFFFE; }
     how.map_fds = 0;
     if (redirect) {
         how.map_fds    = 1;
@@ -1024,31 +1026,39 @@ fun spawn_with(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8,
 }
 
 pub fun spawn(pathname: *u8, argv: **u8, envp: os_shared.Environment) i64 {
-    ret spawn_with(pathname, argv, envp, nil, false, 0, 1, 2, false);
+    ret spawn_with(pathname, argv, envp, nil, false, 0, 1, 2, false, false);
 }
 
 pub fun spawn_grouped(pathname: *u8, argv: **u8, envp: os_shared.Environment) i64 {
-    ret spawn_with(pathname, argv, envp, nil, false, 0, 1, 2, true);
+    ret spawn_with(pathname, argv, envp, nil, false, 0, 1, 2, true, false);
 }
 
 pub fun spawn_in(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8) i64 {
-    ret spawn_with(pathname, argv, envp, cwd, false, 0, 1, 2, false);
+    ret spawn_with(pathname, argv, envp, cwd, false, 0, 1, 2, false, false);
 }
 
 pub fun spawn_redirected(pathname: *u8, argv: **u8, envp: os_shared.Environment, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
-    ret spawn_with(pathname, argv, envp, nil, true, stdin_fd, stdout_fd, stderr_fd, false);
+    ret spawn_with(pathname, argv, envp, nil, true, stdin_fd, stdout_fd, stderr_fd, false, false);
 }
 
 pub fun spawn_redirected_grouped(pathname: *u8, argv: **u8, envp: os_shared.Environment, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
-    ret spawn_with(pathname, argv, envp, nil, true, stdin_fd, stdout_fd, stderr_fd, true);
+    ret spawn_with(pathname, argv, envp, nil, true, stdin_fd, stdout_fd, stderr_fd, true, false);
 }
 
 pub fun spawn_redirected_in(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
-    ret spawn_with(pathname, argv, envp, cwd, true, stdin_fd, stdout_fd, stderr_fd, false);
+    ret spawn_with(pathname, argv, envp, cwd, true, stdin_fd, stdout_fd, stderr_fd, false, false);
 }
 
 pub fun spawn_redirected_in_grouped(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
-    ret spawn_with(pathname, argv, envp, cwd, true, stdin_fd, stdout_fd, stderr_fd, true);
+    ret spawn_with(pathname, argv, envp, cwd, true, stdin_fd, stdout_fd, stderr_fd, true, false);
+}
+
+pub fun spawn_redirected_in_detached(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
+    ret spawn_with(pathname, argv, envp, cwd, true, stdin_fd, stdout_fd, stderr_fd, false, true);
+}
+
+pub fun getsid(pid: i64) i64 {
+    ret syscall1(46, pid::usize);
 }
 
 pub fun running_under_user_emulation() bool {

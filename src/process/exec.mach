@@ -554,7 +554,9 @@ pub fun spawn_with_options(pathname: str, argv: **u8, envp: os.Environment, opti
         ret spawned(pid, pid);
     }
     $or (capability.MACHOS) {
-        val machos_pid: i64 = machos.spawn_redirected_in_grouped(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd);
+        var machos_pid: i64 = 0;
+        if (options.detached) { machos_pid = machos.spawn_redirected_in_detached(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd); }
+        or                    { machos_pid = machos.spawn_redirected_in_grouped(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd); }
         ret spawned(machos_pid, machos_pid);
     }
     $or ($mach.build.sys == $mach.sys.windows) {
@@ -1785,7 +1787,12 @@ test spawn_with_options__detached_has_no_controlling_terminal {
         var argv: [4]usize;
         argv[0] = ("/bin/sh")::usize;
         argv[1] = ("-c")::usize;
-        argv[2] = ("if (true </dev/tty) 2>/dev/null; then echo tty; else echo none; fi; sleep 3600 & echo $!; wait")::usize;
+        $if (capability.MACHOS) {
+            argv[2] = ("test -e /dev/tty && echo tty || echo none; sleep 3600 & echo $!; wait")::usize;
+        }
+        $or {
+            argv[2] = ("if (true </dev/tty) 2>/dev/null; then echo tty; else echo none; fi; sleep 3600 & echo $!; wait")::usize;
+        }
         argv[3] = 0;
         val res_spawn: res[Child, Error] = spawn_with_options("/bin/sh", (?argv[0])::**u8, Environment.inherit{}, options);
         os.close(fds[1]);
@@ -1814,11 +1821,19 @@ test spawn_with_options__detached_has_no_controlling_terminal {
             session     = darwin.getsid(shell.pid);
             grand_group = darwin.getpgid(grandchild);
         }
+        $or (capability.MACHOS) {
+            session     = machos.getsid(shell.pid);
+            grand_group = machos.getpgid(grandchild);
+        }
         val no_tty: bool = total > 5 && out_buf[0] == 'n'::u8 && out_buf[1] == 'o'::u8 && out_buf[2] == 'n'::u8 && out_buf[3] == 'e'::u8 && out_buf[4] == '\n'::u8;
         if (!no_tty || grandchild <= 0 || shell.pgid != shell.pid || session != shell.pid || grand_group != shell.pid) {
             terminate_group(shell);
             wait(shell);
-            ret 3;
+            if (!no_tty) { ret 31; }
+            if (grandchild <= 0) { ret 32; }
+            if (shell.pgid != shell.pid) { ret 33; }
+            if (session != shell.pid) { ret 34; }
+            ret 35;
         }
 
         if (!terminated_ok(terminate_group(shell))) {
@@ -1843,6 +1858,9 @@ test spawn_with_options__detached_has_no_controlling_terminal {
                 }
                 $or ($mach.build.sys == $mach.sys.darwin) {
                     if (darwin.getpgid(grandchild) < 0) { grandchild_gone = true; }
+                }
+                $or (capability.MACHOS) {
+                    if (machos.getpgid(grandchild) < 0) { grandchild_gone = true; }
                 }
             }
             if (!shell_reaped || !grandchild_gone) { os.sleep(20000000); }
