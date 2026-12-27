@@ -2194,7 +2194,8 @@ fun read_input_argv() [4]usize {
         var buf: [4]usize;
         buf[0] = ("/bin/sh")::usize;
         buf[1] = ("-c")::usize;
-        buf[2] = ("read line")::usize;
+        $if (capability.MACHOS) { buf[2] = ("exec cat")::usize; }
+        $or                     { buf[2] = ("read line")::usize; }
         buf[3] = 0;
         ret buf;
     }
@@ -3125,11 +3126,17 @@ $if ($mach.build.sys != $mach.sys.windows) {
     }
 
     test wait_within__a_child_that_ignores_the_request_is_killed {
+        $if (capability.MACHOS) {
+            ret stopped_by("trap '' TERM; echo ready; exec sleep 3600", 9, true);
+        }
         ret stopped_by("trap '' TERM; echo ready; sleep 3600", 9, true);
     }
 
     # the shell ends when asked, and the process it started does not
     test wait_within__a_grandchild_that_ignores_the_request_is_killed {
+        $if (capability.MACHOS) {
+            ret stopped_by("sh -c \"trap '' TERM; echo ready; exec sleep 3600\" & wait", 15, true);
+        }
         ret stopped_by("(trap '' TERM; echo ready; exec sleep 3600) & wait", 15, true);
     }
 }

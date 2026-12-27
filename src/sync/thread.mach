@@ -90,7 +90,7 @@ pub fun message(e: ThreadError) str {
 }
 
 fun native_error(status: i64, operation: io_error.Operation) ThreadError {
-    if (status == ERROR_UNSUPPORTED) { ret ThreadError.unsupported{}; }
+    if (status == ERROR_UNSUPPORTED || os.error_kind(status) == io_error.UNSUPPORTED) { ret ThreadError.unsupported{}; }
     ret ThreadError.native{os.error(status, operation)};
 }
 

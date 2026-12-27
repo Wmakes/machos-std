@@ -104,6 +104,7 @@ val KIND_PIPE: u64 = 4;
 val KIND_LINK: u64 = 6;
 
 val SIGKILL: usize = 9;
+val SIGTERM: usize = 15;
 val SIGPIPE: usize = 13;
 val SIG_IGN: usize = 1;
 
@@ -571,6 +572,7 @@ pub fun open(dirfd: i32, path: *u8, flags: i32, mode: i32) i64 {
     val n:    i64 = resolve(dirfd, path, ?full[0]);
     if (n < 0) { ret n; }
     var native: i32 = flags;
+    if (full[n::usize - 1] == '/') { native = native | O_DIRECTORY; }
     if ((native & O_RDWR) == 0) { native = native | O_RDONLY; }
     ret syscall4(SYS_OPEN, (?full[0])::usize, n::usize, native::u32::usize, mode::u32::usize);
 }
@@ -623,8 +625,12 @@ pub fun stat_path(dirfd: i32, path: *u8, st: *stat_t, flags: i32) i64 {
     val n:    i64 = resolve(dirfd, path, ?full[0]);
     if (n < 0) { ret n; }
     var native: NativeStat;
-    val r:      i64 = syscall4(SYS_STAT, (?full[0])::usize, n::usize, (?native)::usize, flags::u32::usize);
+    val directory: bool = full[n::usize - 1] == '/';
+    var lookup: i32 = flags;
+    if (directory) { lookup = lookup & ~AT_SYMLINK_NOFOLLOW; }
+    val r: i64 = syscall4(SYS_STAT, (?full[0])::usize, n::usize, (?native)::usize, lookup::u32::usize);
     if (r < 0) { ret r; }
+    if (directory && native.kind != KIND_DIR) { ret ENOTDIR; }
     fill_stat(?native, st);
     ret 0;
 }
@@ -689,15 +695,28 @@ pub fun identity_at(dirfd: i32, path: *u8, out: *identities.Identity) i64 {
 
 # REMOVE takes a file or an empty directory; AT_REMOVEDIR says which one
 pub fun unlink(dirfd: i32, path: *u8, flags: i32) i64 {
+    if (flags != 0 && flags != AT_REMOVEDIR) { ret EINVAL; }
     var full: [512]u8;
     val n:    i64 = resolve(dirfd, path, ?full[0]);
     if (n < 0) { ret n; }
+    if (invalid_leaf(?full[0], n::usize)) { ret EINVAL; }
     var native: NativeStat;
     val r:      i64 = syscall4(SYS_STAT, (?full[0])::usize, n::usize, (?native)::usize, 256);
     if (r < 0)                                                  { ret r; }
+    if (full[n::usize - 1] == '/' && native.kind != KIND_DIR)   { ret ENOTDIR; }
     if ((flags & AT_REMOVEDIR) != 0 && native.kind != KIND_DIR) { ret ENOTDIR; }
     if ((flags & AT_REMOVEDIR) == 0 && native.kind == KIND_DIR) { ret EISDIR; }
     ret syscall2(SYS_REMOVE, (?full[0])::usize, n::usize);
+}
+
+fun invalid_leaf(path: *u8, length: usize) bool {
+    var end: usize = length;
+    for (end > 0 && path[end - 1] == '/') { end = end - 1; }
+    if (end == 0) { ret true; }
+    var start: usize = end;
+    for (start > 0 && path[start - 1] != '/') { start = start - 1; }
+    if (path[start] != '.') { ret false; }
+    ret end - start == 1 || (end - start == 2 && path[start + 1] == '.');
 }
 
 pub fun rename(olddir: i32, oldpath: *u8, newdir: i32, newpath: *u8) i64 {
@@ -707,6 +726,13 @@ pub fun rename(olddir: i32, oldpath: *u8, newdir: i32, newpath: *u8) i64 {
     if (fl < 0) { ret fl; }
     val tl: i64 = resolve(newdir, newpath, ?to[0]);
     if (tl < 0) { ret tl; }
+    if (invalid_leaf(?from[0], fl::usize) || invalid_leaf(?to[0], tl::usize)) { ret EINVAL; }
+    if (from[fl::usize - 1] == '/' || to[tl::usize - 1] == '/') {
+        var st: stat_t;
+        val result: i64 = stat_path(olddir, oldpath, ?st, AT_SYMLINK_NOFOLLOW);
+        if (result < 0) { ret result; }
+        if ((st.st_mode & S_IFMT) != S_IFDIR) { ret ENOTDIR; }
+    }
     ret syscall4(SYS_RENAME, (?from[0])::usize, fl::usize, (?to[0])::usize, tl::usize);
 }
 
@@ -773,6 +799,7 @@ pub fun directory_next(cursor: *DirectoryCursor, out: *DirectoryEntry) i64 {
     if (cursor.entry.kind == KIND_DIR)  { hint = 4; }
     or (cursor.entry.kind == KIND_DEV)  { hint = 2; }
     or (cursor.entry.kind == KIND_PIPE) { hint = 1; }
+    or (cursor.entry.kind == KIND_LINK) { hint = 10; }
     @out = DirectoryEntry{name: (?cursor.name[0])::str, length: n, type_hint: hint};
     ret 1;
 }
@@ -954,11 +981,12 @@ pub fun getpgid(pid: i64) i64 {
 
 pub fun terminate_group(pgid: i64) i64 {
     if (pgid <= 0) { ret EINVAL; }
-    ret syscall2(SYS_KILL, (0 - pgid)::usize, SIGKILL);
+    ret syscall2(SYS_KILL, (0 - pgid)::usize, SIGTERM);
 }
 
 pub fun kill_group(pgid: i64) i64 {
-    ret terminate_group(pgid);
+    if (pgid <= 0) { ret EINVAL; }
+    ret syscall2(SYS_KILL, (0 - pgid)::usize, SIGKILL);
 }
 
 pub fun probe_group(pgid: i64) i64 {
@@ -1483,6 +1511,9 @@ val SYS_SOCK_STATUS:  usize = 89;
 val QUEUE_ADD:        usize = 1;
 val QUEUE_DEL:        usize = 2;
 val QUEUE_MOD:        usize = 3;
+val QUEUE_WATCH_CHILD: usize = 4;
+val QUEUE_UNWATCH_CHILD: usize = 5;
+val SYS_READLINK:     usize = 117;
 
 pub val IO_EVENT_READ:   u32 = 0x01;
 pub val IO_EVENT_WRITE:  u32 = 0x02;
@@ -1889,7 +1920,7 @@ pub fun error_kind(code: i64) io_error.Kind {
     or (code == ENOMEM || code == ENFILE || code == EMFILE || code == ENOSPC) { ret io_error.RESOURCE_EXHAUSTED; }
     or (code == EINVAL)                                                       { ret io_error.INVALID; }
     or (code == ENOTSUP || code == ENOSYS)                                    { ret io_error.UNSUPPORTED; }
-    or (code == ENOENT)                                                       { ret io_error.NOT_FOUND; }
+    or (code == ENOENT || code == ESRCH)                                      { ret io_error.NOT_FOUND; }
     or (code == EEXIST)                                                       { ret io_error.EXISTS; }
     or (code == ENOTDIR)                                                      { ret io_error.NOT_DIRECTORY; }
     or (code == EISDIR)                                                       { ret io_error.IS_DIRECTORY; }
@@ -1955,8 +1986,8 @@ pub fun error_message(code: i64) str {
 
 # Map a secret region with a guard page on either side. MachOS cannot lock it.
 pub fun map_secret(span: usize, page: usize, out: *ptr, locking: *bool) i64 {
-    @locking = false;
-    ret map_guarded(span, page, out);
+    @locking = true;
+    ret ENOTSUP;
 }
 
 pub fun map_guarded(span: usize, page: usize, out: *ptr) i64 {
@@ -2148,11 +2179,12 @@ pub fun temp_dir_native(buf: *u8, capacity: usize) i64 {
 }
 
 pub fun unlink_force(dirfd: i32, path: *u8, flags: i32) i64 {
+    if (dirfd == AT_FDCWD || path == nil || path[0] == '/') { ret EINVAL; }
     ret unlink(dirfd, path, flags);
 }
 
 pub fun unlink_force_native(dirfd: i32, path: *u8, flags: i32) i64 {
-    ret unlink_native(dirfd, path, flags);
+    ret unlink_force(dirfd, path, flags);
 }
 
 pub fun spawn_redirected_in_detached_native(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
@@ -2169,8 +2201,10 @@ pub fun spawn_native_with(pathname: *u8, argv: **u8, envp: os_shared.Environment
 
 fwd MemoryStatus: os_shared.MemoryStatus;
 
-# Operations without a corresponding MachOS primitive.
-pub fun read_link(path: *u8, buf: *u8, size: usize) i64 { ret ENOTSUP; }
+pub fun read_link(path: *u8, buf: *u8, size: usize) i64 {
+    if (path == nil || buf == nil) { ret EFAULT; }
+    ret syscall4(SYS_READLINK, path::usize, str_len(path), buf::usize, size);
+}
 pub fun read_link_native(path: *u8, buf: *u8, size: usize) i64 {
     ret read_link(path, buf, size);
 }
@@ -2179,10 +2213,34 @@ pub fun console_watch(handler: usize) i64 { ret ENOTSUP; }
 pub fun console_unwatch(handler: usize) i64 { ret ENOTSUP; }
 pub fun known_folder(id: ptr, buf: *u8, size: usize) i64 { ret ENOTSUP; }
 pub fun memory_status(out: *MemoryStatus) i64 { ret ENOTSUP; }
-pub fun process_watch(queue: *os_shared.IoQueue, pid: i64, context: u64) i64 { ret ENOTSUP; }
-pub fun process_unwatch(queue: *os_shared.IoQueue, watch: i64) i64 { ret ENOTSUP; }
-pub fun sock_unacknowledged(fd: usize, output: *u64) i64 { ret ENOTSUP; }
-pub fun sock_send_file(fd: usize, file: i32, offset: u64, len: usize) i64 { ret ENOTSUP; }
+pub fun process_watch(queue: *os_shared.IoQueue, pid: i64, context: u64) i64 {
+    if (queue == nil || pid <= 0 || context == 0) { ret EINVAL; }
+    val result: i64 = syscall5(SYS_QUEUE_CTL, queue.handle, QUEUE_WATCH_CHILD, pid::usize, 0, context);
+    if (result < 0) { ret result; }
+    ret pid;
+}
+
+pub fun process_unwatch(queue: *os_shared.IoQueue, watch: i64) i64 {
+    if (queue == nil || watch <= 0) { ret EINVAL; }
+    ret syscall5(SYS_QUEUE_CTL, queue.handle, QUEUE_UNWATCH_CHILD, watch::usize, 0, 0);
+}
+
+pub fun sock_unacknowledged(fd: usize, output: *u64) i64 {
+    if (output == nil) { ret EINVAL; }
+    val bytes: i64 = syscall2(SYS_SOCK_STATUS, fd, 2);
+    if (bytes < 0) { ret bytes; }
+    @output = bytes::u64;
+    ret 0;
+}
+
+pub fun sock_send_file(fd: usize, file: i32, offset: u64, len: usize) i64 {
+    var buf: [16384]u8;
+    var count: usize = len;
+    if (count > 16384) { count = 16384; }
+    val got: i64 = read_at(file, ?buf[0], count, offset);
+    if (got <= 0) { ret got; }
+    ret sock_send(fd, ?buf[0], got::usize);
+}
 pub fun spawn_command_line(application: *u8, command_line: *u8, envp: os_shared.Environment, cwd: *u8) i64 { ret ENOTSUP; }
 pub fun spawn_command_line_with(application: *u8, command_line: *u8, envp: os_shared.Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, placement: os_shared.SpawnPlacement) i64 { ret ENOTSUP; }
 
