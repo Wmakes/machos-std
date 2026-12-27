@@ -9,35 +9,15 @@ pub fun cleanup_listener(listener: *types.Listener) i64 {
     ret native.ENOTSUP;
 }
 
-pub fun create_stream(value: endpoint.Endpoint, asynchronous: bool, handle: *usize) i64 {
+pub fun prepare_bind(value: endpoint.Endpoint, options: types.BindOptions) i64 {
     ret native.ENOTSUP;
 }
 
-pub fun connect_start(handle: usize, value: endpoint.Endpoint) i64 {
+pub fun capture_identity(listener: *types.Listener) i64 {
     ret native.ENOTSUP;
 }
 
-pub fun connect_begin(handle: usize, value: endpoint.Endpoint) i64 {
-    ret native.ENOTSUP;
-}
-
-pub fun bind(listener: *types.Listener, value: endpoint.Endpoint, options: types.BindOptions) i64 {
-    ret native.ENOTSUP;
-}
-
-pub fun start_listener(listener: *types.Listener, backlog: i32) i64 {
-    ret native.ENOTSUP;
-}
-
-pub fun listen(listener: *types.Listener, value: endpoint.Endpoint, options: types.ListenOptions) i64 {
-    ret native.ENOTSUP;
-}
-
-pub fun connect(stream: *types.Stream, value: endpoint.Endpoint, asynchronous: bool) i64 {
-    ret native.ENOTSUP;
-}
-
-pub fun accept(listener: *types.Listener, stream: *types.Stream, asynchronous: bool) i64 {
+pub fun apply_permissions(value: endpoint.Endpoint, permissions: u32) i64 {
     ret native.ENOTSUP;
 }
 
@@ -53,7 +33,7 @@ pub fun shutdown_write(handle: usize) i64 {
     ret native.ENOTSUP;
 }
 
-pub fun peer_identity(handle: usize, server_side: bool, identity: *types.PeerIdentity) i64 {
+pub fun peer_identity(handle: usize, identity: *types.PeerIdentity) i64 {
     ret native.ENOTSUP;
 }
 

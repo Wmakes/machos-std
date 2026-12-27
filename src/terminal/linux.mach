@@ -1,6 +1,6 @@
 # linux terminal keyboard input backend (see ../terminal.mach)
 #
-# raw ioctl(TCGETS/TCSETSF) over std.system.os.linux's syscall3 -- no libc,
+# raw ioctl(TCGETS/TCSETSF) over std.system.os.linux's ioctl -- no libc,
 # matching the rest of std.system.os.linux. owns only the genuinely per-os
 # pieces (mode toggle and single-byte poll); the portable Key type and arrow
 # decoding live in the parent. raw-mode state is a single process-global toggle
@@ -27,32 +27,11 @@ $or {
 }
 
 # ioctl request numbers (asm-generic, shared by x86_64/aarch64/riscv64)
-val TCGETS:     usize = 0x5401;  # fetch current termios
-val TCSETSF:    usize = 0x5404;  # apply termios after flushing unread input
-val TCFLSH:     usize = 0x540B;  # flush a queue
-val TCIFLUSH:   usize = 0;       # ...the input queue
-val TIOCGWINSZ: usize = 0x5413;  # fetch the window size
-
-# ioctl and ppoll numbers differ between the x86_64 table and the generic
-# aarch64/riscv64 table, the same split std.system.os.linux uses everywhere.
-# riscv32 has only the 64-bit-time ppoll, whose timespec is two i64 words,
-# the same layout as the plain ppoll's on every 64-bit isa.
-$if ($mach.build.arch == $mach.arch.x86_64) {
-    val SYS_IOCTL: usize = 16;
-    val SYS_PPOLL: usize = 271;
-}
-$or ($mach.build.arch == $mach.arch.riscv32) {
-    val SYS_IOCTL: usize = 29;
-    val SYS_PPOLL: usize = 414;
-}
-$or {
-    val SYS_IOCTL: usize = 29;
-    val SYS_PPOLL: usize = 73;
-}
-
-fun ioctl(fd: i32, request: usize, argp: usize) i64 {
-    ret sys.syscall3(SYS_IOCTL, fd::isize::usize, request, argp);
-}
+val TCGETS:   usize = 0x5401;  # fetch current termios
+val TCSETSF:  usize = 0x5404;  # apply termios after flushing unread input
+val TCFLSH:   usize = 0x540B;  # flush a queue
+val TCIFLUSH: usize = 0;       # ...the input queue
+val FIONREAD: usize = 0x541B;  # fetch the bytes queued to read
 
 # the kernel's struct termios (linux uapi termbits.h), not glibc's -- this is
 # what TCGETS/TCSETS copy: 4 u32 flag words, one line-discipline byte, then 19
@@ -65,27 +44,6 @@ rec Termios {
     lflag: u32;
     line:  u8;
     cc:    [19]u8;
-}
-
-# the kernel's struct winsize: rows and columns in cells, then pixels, 8 bytes
-rec Winsize {
-    rows:   u16;
-    cols:   u16;
-    xpixel: u16;
-    ypixel: u16;
-}
-
-# the kernel's struct pollfd, 8 bytes
-rec PollFd {
-    fd:      i32;
-    events:  i16;
-    revents: i16;
-}
-
-# the kernel's struct __kernel_timespec, 16 bytes on every isa ppoll is called on here
-rec Timespec {
-    sec:  i64;
-    nsec: i64;
 }
 
 val IGNBRK: u32 = 0x0001;
@@ -109,21 +67,15 @@ val IEXTEN: u32   = 0x8000;
 val VTIME:  usize = 5;
 val VMIN:   usize = 6;
 
-val POLLIN:   i16 = 0x0001;
-val POLLOUT:  i16 = 0x0004;
-val POLLERR:  i16 = 0x0008;
-val POLLHUP:  i16 = 0x0010;
-val POLLNVAL: i16 = 0x0020;
-
 var _saved:      Termios;
 var _raw_active: bool = false;
 
 fun tcgetattr(fd: i32, out: *Termios) i64 {
-    ret ioctl(fd, TCGETS, out::usize);
+    ret sys.ioctl(fd, TCGETS, out::usize);
 }
 
 fun tcsetattr(fd: i32, t: *Termios) i64 {
-    ret ioctl(fd, TCSETSF, t::usize);
+    ret sys.ioctl(fd, TCSETSF, t::usize);
 }
 
 # whether a descriptor is a terminal
@@ -142,7 +94,7 @@ pub fun is_terminal(fd: usize) bool {
 # ---
 # ret: ok, or the native refusal
 pub fun flush_input() terr.Operation {
-    val r: i64 = ioctl(sys.STDIN_FD, TCFLSH, TCIFLUSH);
+    val r: i64 = sys.ioctl(sys.STDIN_FD, TCFLSH, TCIFLUSH);
     if (r < 0) { ret terr.Operation.err{terr.TermError.native{os.error(r, io_error.OP_OPTION)}}; }
     ret terr.Operation.ok{};
 }
@@ -257,8 +209,8 @@ pub fun stdout_is_terminal() bool {
 # ---
 # ret: its columns and rows, or the native refusal (ENOTTY when stdout is not a terminal)
 pub fun size() terr.Measured {
-    var ws: Winsize;
-    val r:  i64 = ioctl(sys.STDOUT_FD, TIOCGWINSZ, (?ws)::usize);
+    var ws: sys.Winsize;
+    val r:  i64 = sys.ioctl(sys.STDOUT_FD, sys.TIOCGWINSZ, (?ws)::usize);
     if (r < 0) { ret terr.Measured.err{terr.TermError.native{os.error(r, io_error.OP_OPTION)}}; }
     ret terr.Measured.ok{dims.Size{cols: ws.cols, rows: ws.rows}};
 }
@@ -288,14 +240,22 @@ pub fun wait_input_with(wake: os.Waitable, timeout_ms: i64) terr.Ready {
     ret wait_fds(wake.native::i64, timeout_ms);
 }
 
+# the bytes queued to read on standard input, 0 when the system refuses to say,
+# as it does with EIO for a hung-up terminal
+fun queued_input() usize {
+    var n: i32 = 0;
+    if (sys.ioctl(sys.STDIN_FD, FIONREAD, (?n)::usize) < 0 || n < 0) { ret 0; }
+    ret n::usize;
+}
+
 # the wait on standard input and, unless negative, the descriptor `wake`
 fun wait_fds(wake: i64, timeout_ms: i64) terr.Ready {
-    var pfd: [2]PollFd;
-    pfd[0] = PollFd{fd: sys.STDIN_FD, events: POLLIN, revents: 0};
-    pfd[1] = PollFd{fd: wake::i32, events: POLLIN, revents: 0};
+    var pfd: [2]sys.PollFd;
+    pfd[0] = sys.PollFd{fd: sys.STDIN_FD, events: sys.POLLIN, revents: 0};
+    pfd[1] = sys.PollFd{fd: wake::i32, events: sys.POLLIN, revents: 0};
     var n: usize = 1;
     if (wake >= 0) { n = 2; }
-    var ts: Timespec;
+    var ts: os.Timespec;
     var at: usize = 0;
     if (timeout_ms >= 0) {
         ts.sec  = timeout_ms / 1000;
@@ -303,15 +263,15 @@ fun wait_fds(wake: i64, timeout_ms: i64) terr.Ready {
         at      = (?ts)::usize;
     }
 
-    val r: i64 = sys.syscall5(SYS_PPOLL, (?pfd[0])::usize, n, at, 0, 0);
-    if (r == sys.EINTR)                 { ret terr.Ready.ok{false}; }
-    if (r < 0)                          { ret terr.Ready.err{terr.TermError.native{os.error(r, io_error.OP_WAIT)}}; }
-    if (r == 0)                         { ret terr.Ready.ok{false}; }
-    if ((pfd[0].revents & POLLIN) != 0) { ret terr.Ready.ok{true}; }
-    if ((pfd[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-        ret terr.Ready.err{terr.TermError.native{os.error(sys.EIO, io_error.OP_WAIT)}};
-    }
-    ret terr.Ready.ok{false};
+    val r: i64 = sys.syscall5(sys.SYS_PPOLL, (?pfd[0])::usize, n, at, 0, 0);
+    if (r == sys.EINTR) { ret terr.Ready.ok{false}; }
+    if (r < 0)          { ret terr.Ready.err{terr.TermError.native{os.error(r, io_error.OP_WAIT)}}; }
+    if (r == 0)         { ret terr.Ready.ok{false}; }
+
+    val hung:   bool  = (pfd[0].revents & (sys.POLLERR | sys.POLLHUP | sys.POLLNVAL)) != 0;
+    var queued: usize = 0;
+    if (hung) { queued = queued_input(); }
+    ret terr.wait_outcome((pfd[0].revents & sys.POLLIN) != 0, hung, queued, os.error(sys.EIO, io_error.OP_WAIT));
 }
 
 # read the input bytes waiting on standard input without blocking
@@ -340,8 +300,8 @@ pub fun write_output(buf: *u8, n: usize) terr.Transfer {
         val w: i64 = sys.write(sys.STDOUT_FD, ?buf[done], n - done);
         # a nonblocking stdout that is full waits until it drains
         if (w == sys.EAGAIN) {
-            var pfd: PollFd = PollFd{fd: sys.STDOUT_FD, events: POLLOUT, revents: 0};
-            sys.syscall5(SYS_PPOLL, (?pfd)::usize, 1, 0, 0, 0);
+            var pfd: sys.PollFd = sys.PollFd{fd: sys.STDOUT_FD, events: sys.POLLOUT, revents: 0};
+            sys.syscall5(sys.SYS_PPOLL, (?pfd)::usize, 1, 0, 0, 0);
             cnt;
         }
         if (w < 0) { ret terr.Transfer.err{terr.TermError.native{os.error(w, io_error.OP_WRITE)}}; }
@@ -370,8 +330,8 @@ test termios__layout {
 }
 
 test winsize__layout {
-    if ($size_of(Winsize) != 8 || $offset_of(Winsize, cols) != 2)  { ret 1; }
-    if ($size_of(PollFd) != 8 || $offset_of(PollFd, revents) != 6) { ret 2; }
-    if ($size_of(Timespec) != 16)                                  { ret 3; }
+    if ($size_of(sys.Winsize) != 8 || $offset_of(sys.Winsize, cols) != 2)  { ret 1; }
+    if ($size_of(sys.PollFd) != 8 || $offset_of(sys.PollFd, revents) != 6) { ret 2; }
+    if ($size_of(os.Timespec) != 16)                                       { ret 3; }
     ret 0;
 }

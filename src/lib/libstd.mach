@@ -19,6 +19,8 @@ fwd std.collections.slice;
 fwd std.collections.vector;
 fwd std.collections.sized_vector;
 fwd std.collections.map;
+fwd std.collections.ordered_map;
+fwd std.collections.index;
 fwd std.collections.natural;
 fwd std.collections.sort;
 fwd std.collections.set;
@@ -42,6 +44,7 @@ fwd memory_buffers: std.memory.buffers;
 fwd std.io.writer;
 fwd std.io.reader;
 fwd std.io.handle;
+fwd std.io.stream;
 fwd io_error: std.io.error;
 fwd std.io.file;
 
@@ -53,6 +56,8 @@ $if (capability.HAS_THREADS) {
 $if (capability.HAS_THREADS) {
     fwd io_runtime:   std.io.runtime;
     fwd io_lifecycle: std.io.lifecycle;
+    fwd io_route:     std.io.route;
+    fwd io_wake:      std.io.wake;
 }
 
 fwd std.filesystem;
@@ -63,6 +68,11 @@ $if (capability.HAS_THREADS) {
 
 $if (capability.HAS_WATCH) {
     fwd fs_watch: std.filesystem.watch;
+}
+
+# keep the windows backend's cross-module tests reachable from dependency test runs
+$if ($mach.build.sys == $mach.sys.windows) {
+    use windows_tests: std.system.os.windows.tests;
 }
 
 # keep the import-attribution census reachable from dependency test runs
@@ -112,6 +122,10 @@ fwd std.chrono.time;
 fwd std.chrono.date;
 fwd chrono_format: std.chrono.format;
 
+$if (capability.HAS_CLOCK) {
+    fwd std.chrono.monotonic;
+}
+
 fwd std.encoding.hex;
 fwd std.encoding.leb128;
 fwd std.encoding.binary;
@@ -128,6 +142,10 @@ fwd std.process.env;
 
 $if (capability.HAS_THREADS) {
     fwd std.process.exec;
+}
+
+$if (capability.HAS_PROCESS && capability.HAS_TERMINAL && !capability.MACHOS) {
+    fwd std.process.pty;
 }
 
 $if (capability.HAS_IO_QUEUE) {

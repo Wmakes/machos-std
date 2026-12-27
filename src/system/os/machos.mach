@@ -211,6 +211,8 @@ pub val O_DIRECTORY: i32 = 128;
 pub val O_NOFOLLOW:  i32 = 256;
 pub val O_NONBLOCK:  i32 = 512; # pipes, terminals and sockets return EAGAIN instead of waiting
 
+pub val X_OK: i32 = 1;
+
 pub val AT_FDCWD:            i32 = -100;
 pub val AT_SYMLINK_NOFOLLOW: i32 = 0x0100;
 pub val AT_REMOVEDIR:        i32 = 0x0200;
@@ -527,10 +529,12 @@ pub fun numa_move(p: ptr, size: usize, node: usize) i64 {
 }
 
 # a private copy of a file's pages
-pub fun map_file(fd: i32, offset: usize, size: usize, prot: u32) ptr {
+pub fun map_file(fd: i32, offset: usize, size: usize, prot: u32, out: *ptr) i64 {
+    if (size == 0) { ret EINVAL; }
     val res: i64 = syscall5(SYS_MMAP, 0, size, prot::usize | (MAP_PRIVATE << 8), fd::isize::usize, offset);
-    if (res < 0) { ret nil; }
-    ret res::usize::ptr;
+    if (res < 0) { ret res; }
+    @out = res::usize::ptr;
+    ret 0;
 }
 
 # file mappings are private copies: there is nothing to write back
@@ -622,6 +626,13 @@ pub fun stat_path(dirfd: i32, path: *u8, st: *stat_t, flags: i32) i64 {
     val r:      i64 = syscall4(SYS_STAT, (?full[0])::usize, n::usize, (?native)::usize, flags::u32::usize);
     if (r < 0) { ret r; }
     fill_stat(?native, st);
+    ret 0;
+}
+
+pub fun stat_identity(fd: i32, st: *stat_t, out: *identities.Identity) i64 {
+    val result: i64 = stat(fd, st);
+    if (result < 0) { ret result; }
+    @out = identities.native(identities.MACHOS_LOCAL, st.st_dev, st.st_ino);
     ret 0;
 }
 
@@ -764,6 +775,11 @@ pub fun directory_next(cursor: *DirectoryCursor, out: *DirectoryEntry) i64 {
     or (cursor.entry.kind == KIND_PIPE) { hint = 1; }
     @out = DirectoryEntry{name: (?cursor.name[0])::str, length: n, type_hint: hint};
     ret 1;
+}
+
+pub fun directory_refused_native(cursor: *DirectoryCursor, out: *os_shared.NativeEntry) i64 {
+    if (cursor == nil || out == nil || cursor.address != cursor::usize || !cursor.active) { ret EINVAL; }
+    ret 0;
 }
 
 pub fun directory_dnit(cursor: *DirectoryCursor) i64 {
@@ -980,7 +996,7 @@ fun pack(list: **u8, out: *u8, cap: usize) i64 {
 # redirect: whether stdin, stdout and stderr replace the inherited handles
 # grouped:  whether it leads a new process group
 # ret:      the child's pid, or a negative native code
-fun spawn_with(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8, redirect: bool, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, grouped: bool, detached: bool) i64 {
+fun spawn_impl(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8, redirect: bool, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, grouped: bool, detached: bool) i64 {
     if (pathname == nil) { ret EFAULT; }
     if (sel envp.given) {
         if (envp.given == nil) { ret EINVAL; }
@@ -1025,36 +1041,50 @@ fun spawn_with(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8,
     ret pid;
 }
 
+pub fun spawn_with(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, placement: os_shared.SpawnPlacement) i64 {
+    if (sel placement.pty || sel placement.foreground) { ret ENOTSUP; }
+    val redirected: bool = stdin_fd != -1 || stdout_fd != -1 || stderr_fd != -1;
+    ret spawn_impl(pathname, argv, envp, cwd, redirected, stdin_fd, stdout_fd, stderr_fd, sel placement.grouped, sel placement.detached);
+}
+
+pub fun spawn_redirected_in_foreground(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
+    ret ENOTSUP;
+}
+
+pub fun terminal_reclaim(group: i64) i64 { ret ENOTSUP; }
+
+pub fun release_group(pgid: i64) i64 { ret 0; }
+
 pub fun spawn(pathname: *u8, argv: **u8, envp: os_shared.Environment) i64 {
-    ret spawn_with(pathname, argv, envp, nil, false, 0, 1, 2, false, false);
+    ret spawn_impl(pathname, argv, envp, nil, false, 0, 1, 2, false, false);
 }
 
 pub fun spawn_grouped(pathname: *u8, argv: **u8, envp: os_shared.Environment) i64 {
-    ret spawn_with(pathname, argv, envp, nil, false, 0, 1, 2, true, false);
+    ret spawn_impl(pathname, argv, envp, nil, false, 0, 1, 2, true, false);
 }
 
 pub fun spawn_in(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8) i64 {
-    ret spawn_with(pathname, argv, envp, cwd, false, 0, 1, 2, false, false);
+    ret spawn_impl(pathname, argv, envp, cwd, false, 0, 1, 2, false, false);
 }
 
 pub fun spawn_redirected(pathname: *u8, argv: **u8, envp: os_shared.Environment, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
-    ret spawn_with(pathname, argv, envp, nil, true, stdin_fd, stdout_fd, stderr_fd, false, false);
+    ret spawn_impl(pathname, argv, envp, nil, true, stdin_fd, stdout_fd, stderr_fd, false, false);
 }
 
 pub fun spawn_redirected_grouped(pathname: *u8, argv: **u8, envp: os_shared.Environment, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
-    ret spawn_with(pathname, argv, envp, nil, true, stdin_fd, stdout_fd, stderr_fd, true, false);
+    ret spawn_impl(pathname, argv, envp, nil, true, stdin_fd, stdout_fd, stderr_fd, true, false);
 }
 
 pub fun spawn_redirected_in(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
-    ret spawn_with(pathname, argv, envp, cwd, true, stdin_fd, stdout_fd, stderr_fd, false, false);
+    ret spawn_impl(pathname, argv, envp, cwd, true, stdin_fd, stdout_fd, stderr_fd, false, false);
 }
 
 pub fun spawn_redirected_in_grouped(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
-    ret spawn_with(pathname, argv, envp, cwd, true, stdin_fd, stdout_fd, stderr_fd, true, false);
+    ret spawn_impl(pathname, argv, envp, cwd, true, stdin_fd, stdout_fd, stderr_fd, true, false);
 }
 
 pub fun spawn_redirected_in_detached(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
-    ret spawn_with(pathname, argv, envp, cwd, true, stdin_fd, stdout_fd, stderr_fd, false, true);
+    ret spawn_impl(pathname, argv, envp, cwd, true, stdin_fd, stdout_fd, stderr_fd, false, true);
 }
 
 pub fun getsid(pid: i64) i64 {
@@ -1070,13 +1100,50 @@ pub fun getpid() i64 {
 }
 
 # install a process signal action, returning the previous handler
+# POSIX_SIGNAL op 0 queries or replaces the full disposition atomically.
+pub rec SignalAction {
+    handler:  usize;
+    mask:     u64;
+    flags:    u64;
+    restorer: usize;
+    dispatch: usize;
+}
+
+#[naked]
+#[symbol("_std_process_machos_sigreturn")]
+fun machos_sigreturn() {
+    asm x86-64 {
+        mov rax, 41
+        syscall
+    }
+}
+
+pub fun signal_install(signal: i32, handler: usize, blocked: u64, restart: bool, previous: *SignalAction) i64 {
+    var action: SignalAction = SignalAction{handler: handler, restorer: machos_sigreturn::usize};
+    action.mask = blocked << 1 | (blocked >> 63);
+    if (restart) { action.flags = 0x10000000; }
+    ret syscall4(110, 0, signal::usize, (?action)::usize, previous::usize);
+}
+
+pub fun signal_restore(signal: i32, previous: *SignalAction) i64 {
+    if (previous == nil) { ret EINVAL; }
+    ret syscall4(110, 0, signal::usize, previous::usize, 0);
+}
+
+pub fun signal_ignored(signal: i32) i64 {
+    var action: SignalAction;
+    val result: i64 = syscall4(110, 0, signal::usize, 0, (?action)::usize);
+    if (result < 0) { ret result; }
+    ret (action.handler == SIG_IGN)::i64;
+}
+
 pub fun signal_action(signal: usize, handler: usize, restorer: usize, mask: usize) i64 {
     ret syscall4(SYS_SIGACTION, signal, handler, restorer, mask);
 }
 
 # send a signal to this process
-pub fun signal_raise(signal: usize) i64 {
-    ret syscall2(SYS_KILL, getpid()::usize, signal);
+pub fun signal_raise(signal: i32) i64 {
+    ret syscall2(SYS_KILL, getpid()::usize, signal::usize);
 }
 
 # MachOS gives every process 256 handles
@@ -1227,8 +1294,8 @@ fun thread_trampoline(context: *usize) {
     val setup:            *i64  = setup_addr::*i64;
     val run:              *i64  = run_addr::*i64;
     atomic.store(setup, 1);
-    thread_wake(setup);
-    for (atomic.load(run) == 0) { thread_wait(run, 0); }
+    syscall2(SYS_FUTEX_WAKE, setup::usize, 1);
+    for (atomic.load(run) == 0) { syscall3(SYS_FUTEX_WAIT, run::usize, 0, 0); }
 
     var detached: i64 = 0;
     if (atomic.load(run) > 0) {
@@ -1257,10 +1324,10 @@ fun thread_trampoline(context: *usize) {
 
         test r10, r10
         jnz 1f
-        mov qword [r14], 1
+        mov dword [r14], 1
         mov rdi, r14
         mov rsi, 1
-        mov rax, 82           # FUTEX_WAKE
+        mov rax, 102          # FUTEX_WAKE32
         syscall
         jmp 2f
     1:
@@ -1276,7 +1343,7 @@ fun thread_trampoline(context: *usize) {
 }
 
 pub fun thread_spawn(
-    f: fun(*u8), arg: *u8, state: *i64, reclaimable: *i64,
+    f: fun(*u8), arg: *u8, state: *i64, reclaimable: *u32,
     owner: ptr, owner_size: usize, name: *u8,
     stack_reserve: usize, stack_commit: usize, native: *usize,
 ) i64 {
@@ -1317,16 +1384,16 @@ pub fun thread_spawn(
     # these handshake words are context slots 9 and 10
     val setup: *i64 = (child_sp + 72)::*i64;
     val run:   *i64 = (child_sp + 80)::*i64;
-    for (atomic.load(setup) == 0) { thread_wait(setup, 0); }
+    for (atomic.load(setup) == 0) { syscall3(SYS_FUTEX_WAIT, setup::usize, 0, 0); }
     if (name != nil) { syscall4(SYS_THREAD_NAME, 1, name::usize, str_len(name), tid::usize); }
     @native = 0;
     atomic.store(run, 1);
-    thread_wake(run);
+    syscall2(SYS_FUTEX_WAKE, run::usize, 1);
     ret tid;
 }
 
-pub fun thread_join(native: usize, reclaimable: *i64) i64 {
-    for (atomic.load(reclaimable) == 0) { thread_wait(reclaimable, 0); }
+pub fun thread_join(native: usize, reclaimable: *u32) i64 {
+    for (atomic.load_u32(reclaimable) == 0) { thread_wait(reclaimable, 0); }
     ret 0;
 }
 
@@ -1343,13 +1410,13 @@ pub fun thread_current_name(name: *u8, cap: usize) i64 {
 }
 
 # sleep while *addr == expected (spurious wakeups are possible)
-pub fun thread_wait(addr: *i64, expected: i64) i64 {
-    ret syscall3(SYS_FUTEX_WAIT, addr::usize, expected::usize, 0);
+pub fun thread_wait(addr: *u32, expected: u32) i64 {
+    ret syscall3(101, addr::usize, expected::usize, 0);
 }
 
 # the same, until the monotonic clock reaches deadline; 0 when woken (or
 # the value already differed), ETIMEDOUT when the deadline passed
-pub fun thread_wait_until(addr: *i64, expected: i64, deadline: *os_shared.Timespec) i64 {
+pub fun thread_wait_until(addr: *u32, expected: u32, deadline: *os_shared.Timespec) i64 {
     if (deadline == nil || deadline.sec < 0 || deadline.nsec < 0 || deadline.nsec >= 1000000000) { ret EINVAL; }
     for {
         var now:     timespec;
@@ -1358,7 +1425,7 @@ pub fun thread_wait_until(addr: *i64, expected: i64, deadline: *os_shared.Timesp
         val left_ns: i64 = (deadline.sec - now.tv_sec) * 1000000000 + (deadline.nsec - now.tv_nsec);
         if (left_ns <= 0) { ret ETIMEDOUT; }
         val ms:     i64 = (left_ns + 999999) / 1000000;
-        val result: i64 = syscall3(SYS_FUTEX_WAIT, addr::usize, expected::usize, ms::usize);
+        val result: i64 = syscall3(101, addr::usize, expected::usize, ms::usize);
         if (result == EAGAIN || result == EINTR) { ret 0; }
         # an absolute deadline is checked again after a relative kernel timeout.
         if (result != ETIMEDOUT) { ret result; }
@@ -1366,8 +1433,12 @@ pub fun thread_wait_until(addr: *i64, expected: i64, deadline: *os_shared.Timesp
     ret ETIMEDOUT;
 }
 
-pub fun thread_wake(addr: *i64) i64 {
-    ret syscall2(SYS_FUTEX_WAKE, addr::usize, 1);
+pub fun thread_wake_all(addr: *u32) i64 {
+    ret syscall2(102, addr::usize, 0xFFFFFFFF); # FUTEX_WAKE32
+}
+
+pub fun thread_wake(addr: *u32) i64 {
+    ret syscall2(102, addr::usize, 1);
 }
 
 # the block in the FS base (fs:[0] holds its own address)
@@ -1419,19 +1490,15 @@ pub val IO_EVENT_ERROR:  u32 = 0x04;
 pub val IO_EVENT_HANGUP: u32 = 0x08;
 pub val IO_EVENT_WAKE:   u32 = 0x10;
 
-pub rec IoCompletion {
-    context: usize;
-    events:  u32;
-    source:  u16;
-    status:  i64;
-    flags:   u64;
-}
+fwd os_shared.IoCompletion;
 
 pub fun io_queue_create(queue: *os_shared.IoQueue) i64 {
     if (queue == nil) { ret EINVAL; }
     queue.handle       = (-1)::isize::usize;
     queue.wake         = (-1)::isize::usize;
     queue.wake_pending = 0;
+    queue.exposed      = 0;
+    queue.waiters      = 0;
     val q: i64 = syscall0(SYS_QUEUE_CREATE);
     if (q < 0) { ret q; }
     queue.handle = q::usize;
@@ -1439,16 +1506,16 @@ pub fun io_queue_create(queue: *os_shared.IoQueue) i64 {
     ret 0;
 }
 
-fun io_queue_control(queue: *os_shared.IoQueue, op: usize, resource: usize, context: usize, events: u32) i64 {
+fun io_queue_control(queue: *os_shared.IoQueue, op: usize, resource: usize, context: u64, events: u32) i64 {
     if (queue == nil || context == 0 || (events & (IO_EVENT_READ | IO_EVENT_WRITE)) == 0) { ret EINVAL; }
     ret syscall5(SYS_QUEUE_CTL, queue.handle, op, resource, (events & (IO_EVENT_READ | IO_EVENT_WRITE))::usize, context);
 }
 
-pub fun io_queue_watch(queue: *os_shared.IoQueue, resource: usize, context: usize, events: u32) i64 {
+pub fun io_queue_watch(queue: *os_shared.IoQueue, resource: usize, context: u64, events: u32) i64 {
     ret io_queue_control(queue, QUEUE_ADD, resource, context, events);
 }
 
-pub fun io_queue_rearm(queue: *os_shared.IoQueue, resource: usize, context: usize, events: u32) i64 {
+pub fun io_queue_rearm(queue: *os_shared.IoQueue, resource: usize, context: u64, events: u32) i64 {
     ret io_queue_control(queue, QUEUE_MOD, resource, context, events);
 }
 
@@ -1469,15 +1536,16 @@ pub fun io_queue_unwatch(queue: *os_shared.IoQueue, resource: usize) i64 {
 # the last one back, so none is overwritten before it is read
 pub fun io_queue_poll(queue: *os_shared.IoQueue, completions: *IoCompletion, capacity: usize, timeout_ms: i32) i64 {
     if (queue == nil || completions == nil || capacity == 0 || capacity > 1024) { ret EINVAL; }
+    val limit: i32 = os_shared.io_poll_begin(queue, timeout_ms);
     var ms: usize = 0xFFFFFFFF;
-    if (timeout_ms >= 0) { ms = timeout_ms::isize::usize; }
+    if (limit >= 0) { ms = limit::usize; }
     val result: i64 = syscall4(SYS_QUEUE_WAIT, queue.handle, completions::usize, capacity, ms);
-    if (result <= 0) { ret result; }
-    var remaining: usize = result::usize;
+    var remaining: usize = 0;
+    if (result > 0) { remaining = result::usize; }
     for (remaining > 0) {
         remaining = remaining - 1;
         val raw:     usize = completions::usize + remaining * 16;
-        val context: usize = (@(raw::*u64))::usize;
+        val context: u64 = @(raw::*u64);
         var events:  u32   = @((raw + 8)::*u32);
         if (context == 0) {
             events = IO_EVENT_WAKE;
@@ -1490,7 +1558,7 @@ pub fun io_queue_poll(queue: *os_shared.IoQueue, completions: *IoCompletion, cap
         completions[remaining].flags   = events::u64;
         completions[remaining].source  = os_shared.io_context_source(context);
     }
-    ret result;
+    ret os_shared.io_poll_end(queue, timeout_ms, completions, capacity, result);
 }
 
 pub fun io_queue_wait(queue: *os_shared.IoQueue, timeout_ms: i32) i64 {
@@ -1888,6 +1956,10 @@ pub fun error_message(code: i64) str {
 # Map a secret region with a guard page on either side. MachOS cannot lock it.
 pub fun map_secret(span: usize, page: usize, out: *ptr, locking: *bool) i64 {
     @locking = false;
+    ret map_guarded(span, page, out);
+}
+
+pub fun map_guarded(span: usize, page: usize, out: *ptr) i64 {
     val total: usize = span + 2 * page;
     val base:  ptr   = allocate(total);
     if (base == nil) { ret ENOMEM; }
@@ -2043,6 +2115,18 @@ pub fun environ_native() **u8 {
     ret environ();
 }
 
+pub fun environment_name_compare(left: *u8, right: *u8, output: *i32) i64 {
+    ret environment_name_compare_native(left, str_len(left), right, str_len(right), output);
+}
+
+pub fun environment_name_compare_native(left: *u8, left_length: usize, right: *u8, right_length: usize, output: *i32) i64 {
+    ret os_shared.posix_name_compare(left, left_length, right, right_length, output, E2BIG);
+}
+
+pub fun set_inheritable(fd: i32, inheritable: bool) i64 {
+    ret syscall3(34, fd::isize::usize, 2, (!inheritable)::usize); # FCNTL F_SETFD
+}
+
 pub fun temp_dir(buf: *u8, capacity: usize) i64 {
     val n: i64 = getenv("TMPDIR", buf, capacity);
     if (n > 0) {
@@ -2057,6 +2141,50 @@ pub fun temp_dir(buf: *u8, capacity: usize) i64 {
     buf[4] = 0;
     ret 4;
 }
+
+# Native paths and argument arrays use the same bytes as the UTF-8 forms.
+pub fun temp_dir_native(buf: *u8, capacity: usize) i64 {
+    ret temp_dir(buf, capacity);
+}
+
+pub fun unlink_force(dirfd: i32, path: *u8, flags: i32) i64 {
+    ret unlink(dirfd, path, flags);
+}
+
+pub fun unlink_force_native(dirfd: i32, path: *u8, flags: i32) i64 {
+    ret unlink_native(dirfd, path, flags);
+}
+
+pub fun spawn_redirected_in_detached_native(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
+    ret spawn_redirected_in_detached(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd);
+}
+
+pub fun spawn_redirected_in_foreground_native(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32) i64 {
+    ret spawn_redirected_in_foreground(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd);
+}
+
+pub fun spawn_native_with(pathname: *u8, argv: **u8, envp: os_shared.Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, placement: os_shared.SpawnPlacement) i64 {
+    ret spawn_with(pathname, argv, envp, cwd, stdin_fd, stdout_fd, stderr_fd, placement);
+}
+
+fwd MemoryStatus: os_shared.MemoryStatus;
+
+# Operations without a corresponding MachOS primitive.
+pub fun read_link(path: *u8, buf: *u8, size: usize) i64 { ret ENOTSUP; }
+pub fun read_link_native(path: *u8, buf: *u8, size: usize) i64 {
+    ret read_link(path, buf, size);
+}
+
+pub fun console_watch(handler: usize) i64 { ret ENOTSUP; }
+pub fun console_unwatch(handler: usize) i64 { ret ENOTSUP; }
+pub fun known_folder(id: ptr, buf: *u8, size: usize) i64 { ret ENOTSUP; }
+pub fun memory_status(out: *MemoryStatus) i64 { ret ENOTSUP; }
+pub fun process_watch(queue: *os_shared.IoQueue, pid: i64, context: u64) i64 { ret ENOTSUP; }
+pub fun process_unwatch(queue: *os_shared.IoQueue, watch: i64) i64 { ret ENOTSUP; }
+pub fun sock_unacknowledged(fd: usize, output: *u64) i64 { ret ENOTSUP; }
+pub fun sock_send_file(fd: usize, file: i32, offset: u64, len: usize) i64 { ret ENOTSUP; }
+pub fun spawn_command_line(application: *u8, command_line: *u8, envp: os_shared.Environment, cwd: *u8) i64 { ret ENOTSUP; }
+pub fun spawn_command_line_with(application: *u8, command_line: *u8, envp: os_shared.Environment, cwd: *u8, stdin_fd: i32, stdout_fd: i32, stderr_fd: i32, placement: os_shared.SpawnPlacement) i64 { ret ENOTSUP; }
 
 pub fun stat_birth(st: *stat_t, sec: *i64, nsec: *i64) bool {
     ret false;

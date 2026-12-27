@@ -38,6 +38,15 @@ $or {
 # aborted:   close_abort transferred every queued value
 pub tag Status[T]: u8 { invalid; sent; received: T; full; empty; closed; timed_out; cancelled; aborted; }
 
+# the outcome of a transfer made in place, which carries no value
+# ---
+# invalid: a nil or destroyed channel, or a nil callback
+# done:    the callback ran on a slot and the transfer is made
+# full:    no slot was available (try_send_with), or the callback had no room
+#          for the oldest value (receive_run_with)
+# closed:  the channel is closed (and drained, for the receivers)
+pub tag Handoff: u8 { invalid; done; full; closed; }
+
 # a refused channel state operation
 # ---
 # invalid:   a nil channel, nil storage, zero capacity, or a channel that was
@@ -48,7 +57,10 @@ pub tag Status[T]: u8 { invalid; sent; received: T; full; empty; closed; timed_o
 #            remain
 pub tag StateError: u8 { invalid; destroyed; open; busy; }
 
-pub def Operation:  err[StateError];
+# nothing on success, or why the call was refused
+pub def Operation: err[StateError];
+
+# whether a call made the change it names, or why it was refused
 pub def Transition: res[bool, StateError];
 
 val GATE_CLOSED: i64 = -1;
@@ -57,34 +69,38 @@ val GATE_CLOSED: i64 = -1;
 #
 # prepare it with make and release it with dnit. the fields are internal.
 # ---
-# storage:     caller-owned ring of capacity slots
-# capacity:    number of slots in storage
-# head:        index of the oldest queued value
-# len:         number of queued values
-# open:        false once close or close_abort ran
-# initialized: true between make and dnit
-# gate:        in-flight callers, or GATE_CLOSED once destroyed
-# lock:        guards every field above except gate
-# readable:    signalled when a value is queued or the channel closes
-# writable:    signalled when a slot frees or the channel closes
+# storage:      caller-owned ring of capacity slots
+# capacity:     number of slots in storage
+# head:         index of the oldest queued value
+# len:          number of queued values
+# open:         false once close or close_abort ran
+# initialized:  true between make and dnit
+# gate:         in-flight callers, or GATE_CLOSED once destroyed
+# lock:         guards every field above except gate
+# readable:     signalled when a value is queued or the channel closes
+# writable:     signalled when a slot frees or the channel closes
+# gathered:     signalled when gather_depth values are queued or the channel closes
+# gather_depth: the least depth a gather waits for, 0 when none waits
 pub rec Channel[T] {
-    storage:     *T;
-    capacity:    usize;
-    head:        usize;
-    len:         usize;
-    open:        bool;
-    initialized: bool;
-    gate:        i64;
-    lock:        mutex.Mutex;
-    readable:    condition.Condition;
-    writable:    condition.Condition;
+    storage:      *T;
+    capacity:     usize;
+    head:         usize;
+    len:          usize;
+    open:         bool;
+    initialized:  bool;
+    gate:         i64;
+    lock:         mutex.Mutex;
+    readable:     condition.Condition;
+    writable:     condition.Condition;
+    gathered:     condition.Condition;
+    gather_depth: usize;
 }
 
 rec CancelWait {
     condition:    *condition.Condition;
     lock:         *mutex.Mutex;
     registration: *cancel.Registration;
-    done:         i64;
+    done:         u32;
 }
 
 fun cancellation_wake(context: ptr, reason: cancel.Reason) {
@@ -98,9 +114,9 @@ fun cancellation_complete(context: ptr, reason: cancel.Reason) {
     val wait:         *CancelWait          = context::*CancelWait;
     val lock:         *mutex.Mutex         = wait.lock;
     val registration: *cancel.Registration = wait.registration;
-    val done:         *i64                 = ?wait.done;
+    val done:         *u32                 = ?wait.done;
     mutex.lock(lock);
-    atomic.store(done, 1);
+    atomic.store_u32(done, 1);
     os.thread_wake(done);
     val res_finished: cancel.Transition = cancel.finish(registration);
     mutex.unlock(lock);
@@ -155,17 +171,25 @@ fun leave[T](channel: *Channel[T]) {
 # ret:      ok, or invalid for a nil channel, nil storage or zero capacity
 pub fun make[T](channel: *Channel[T], storage: *T, capacity: usize) Operation {
     if (channel == nil || storage == nil || capacity == 0) { ret Operation.err{StateError.invalid{}}; }
-    channel.storage     = storage;
-    channel.capacity    = capacity;
-    channel.head        = 0;
-    channel.len         = 0;
-    channel.open        = true;
-    channel.initialized = true;
-    channel.gate        = 0;
-    channel.lock        = mutex.make();
-    channel.readable    = condition.make();
-    channel.writable    = condition.make();
+    channel.storage      = storage;
+    channel.capacity     = capacity;
+    channel.head         = 0;
+    channel.len          = 0;
+    channel.open         = true;
+    channel.initialized  = true;
+    channel.gate         = 0;
+    channel.lock         = mutex.make();
+    channel.readable     = condition.make();
+    channel.writable     = condition.make();
+    channel.gathered     = condition.make();
+    channel.gather_depth = 0;
     ret Operation.ok{};
+}
+
+# wake whoever the value just queued is enough for, under the lock
+fun value_queued[T](channel: *Channel[T]) {
+    condition.signal(?channel.readable);
+    if (channel.gather_depth != 0 && channel.len >= channel.gather_depth) { condition.broadcast(?channel.gathered); }
 }
 
 fun send_locked[T](channel: *Channel[T], value: T) Status[T] {
@@ -174,7 +198,7 @@ fun send_locked[T](channel: *Channel[T], value: T) Status[T] {
     val index: usize = (channel.head + channel.len) % channel.capacity;
     channel.storage[index] = value;
     channel.len            = channel.len + 1;
-    condition.signal(?channel.readable);
+    value_queued[T](channel);
     ret Status[T].sent{};
 }
 
@@ -250,7 +274,7 @@ fun release_registration(registration: *cancel.Registration, wait: *CancelWait) 
     var owned:        bool              = false;
     if (sel res_detached.ok) { owned = res_detached.ok; }
     if (owned)               { ret; }
-    for (atomic.load(?wait.done) == 0) { os.thread_wait(?wait.done, 0); }
+    for (atomic.load_u32(?wait.done) == 0) { os.thread_wait(?wait.done, 0); }
     mutex.lock(wait.lock);
     mutex.unlock(wait.lock);
 }
@@ -319,6 +343,148 @@ pub fun send_scoped[T](channel: *Channel[T], scope: *cancel.Scope, value: T) Sta
     release_registration(?registration, ?wait);
     leave[T](channel);
     ret result;
+}
+
+# fill the tail slot through write, under the lock
+fun send_locked_with[T, C](channel: *Channel[T], context: *C, write: fun(*C, *T)) Handoff {
+    if (!channel.open)                   { ret Handoff.closed{}; }
+    if (channel.len == channel.capacity) { ret Handoff.full{}; }
+    write(context, ?channel.storage[(channel.head + channel.len) % channel.capacity]);
+    channel.len = channel.len + 1;
+    value_queued[T](channel);
+    ret Handoff.done{};
+}
+
+# send by writing the value straight into its slot, sleeping until one is free
+#
+# write runs under the channel's lock: it fills the slot, which holds a stale or
+# unset T, and must not call back into the channel.
+# ---
+# channel: channel to send on
+# context: handed to write
+# write:   fills the slot
+# ret:     done, closed, or invalid
+pub fun send_with[T, C](channel: *Channel[T], context: *C, write: fun(*C, *T)) Handoff {
+    if (write::usize == 0 || !enter[T](channel)) { ret Handoff.invalid{}; }
+    mutex.lock(?channel.lock);
+    for (channel.open && channel.len == channel.capacity) {
+        condition.wait(?channel.writable, ?channel.lock);
+    }
+    val status: Handoff = send_locked_with[T, C](channel, context, write);
+    mutex.unlock(?channel.lock);
+    leave[T](channel);
+    ret status;
+}
+
+# send_with that never sleeps
+# ---
+# channel: channel to send on
+# context: handed to write
+# write:   fills the slot
+# ret:     done, full, closed, or invalid
+pub fun try_send_with[T, C](channel: *Channel[T], context: *C, write: fun(*C, *T)) Handoff {
+    if (write::usize == 0 || !enter[T](channel)) { ret Handoff.invalid{}; }
+    mutex.lock(?channel.lock);
+    val status: Handoff = send_locked_with[T, C](channel, context, write);
+    mutex.unlock(?channel.lock);
+    leave[T](channel);
+    ret status;
+}
+
+# receive by reading the oldest value in its slot, sleeping until one is queued
+#
+# read runs under the channel's lock: the slot is free again once it returns,
+# so it takes what it needs and must not call back into the channel.
+# ---
+# channel: channel to receive from
+# context: handed to read
+# read:    takes what it needs from the slot
+# ret:     done, closed once closed and drained, or invalid
+pub fun receive_with[T, C](channel: *Channel[T], context: *C, read: fun(*C, *T)) Handoff {
+    if (read::usize == 0 || !enter[T](channel)) { ret Handoff.invalid{}; }
+    mutex.lock(?channel.lock);
+    for (channel.open && channel.len == 0) {
+        condition.wait(?channel.readable, ?channel.lock);
+    }
+    var status: Handoff = Handoff.closed{};
+    if (channel.len != 0) {
+        read(context, ?channel.storage[channel.head]);
+        channel.head = (channel.head + 1) % channel.capacity;
+        channel.len  = channel.len - 1;
+        condition.signal(?channel.writable);
+        status = Handoff.done{};
+    }
+    mutex.unlock(?channel.lock);
+    leave[T](channel);
+    ret status;
+}
+
+# receive a run of values under one lock, sleeping until one is queued
+#
+# read is handed each queued value in its slot, oldest first, until it answers
+# false or none is left, and never waits for another. a value it answers false to
+# stays queued. it runs under the channel's lock, as for receive_with.
+# ---
+# channel: channel to receive from
+# context: handed to read
+# read:    takes what it needs from the slot, or answers that it has no room
+# ret:     done once a value was taken, full when read refused the first, closed
+#          once closed and drained, or invalid
+pub fun receive_run_with[T, C](channel: *Channel[T], context: *C, read: fun(*C, *T) bool) Handoff {
+    if (read::usize == 0 || !enter[T](channel)) { ret Handoff.invalid{}; }
+    mutex.lock(?channel.lock);
+    for (channel.open && channel.len == 0) {
+        condition.wait(?channel.readable, ?channel.lock);
+    }
+
+    var status: Handoff = Handoff.closed{};
+    if (channel.len != 0) { status = Handoff.full{}; }
+    var taken: usize = 0;
+    for (channel.len != 0 && read(context, ?channel.storage[channel.head])) {
+        channel.head = (channel.head + 1) % channel.capacity;
+        channel.len  = channel.len - 1;
+        taken        = taken + 1;
+    }
+    if (taken != 0) { status = Handoff.done{}; }
+
+    # one sender can go on for each slot freed
+    if (taken == 1) { condition.signal(?channel.writable); }
+    or (taken > 1)  { condition.broadcast(?channel.writable); }
+    mutex.unlock(?channel.lock);
+    leave[T](channel);
+    ret status;
+}
+
+# sleep until depth values are queued, the deadline passes or the channel closes,
+# and receive none
+#
+# a receiver that gathers before it receives is woken once for many values, where
+# one that sleeps in a receive is woken for each.
+# ---
+# channel:  channel to wait on
+# depth:    how many values are enough. more than the capacity is the capacity
+# deadline: absolute monotonic instant to stop waiting at
+# ret:      how many values were queued as it returned, 0 at once for a nil or
+#           destroyed channel or an invalid deadline
+pub fun gather[T](channel: *Channel[T], depth: usize, deadline: time.Instant) usize {
+    if (!deadline_valid(deadline) || !enter[T](channel)) { ret 0; }
+    mutex.lock(?channel.lock);
+    var enough: usize = depth;
+    if (enough > channel.capacity) { enough = channel.capacity; }
+
+    var waiting: bool = true;
+    for (waiting && channel.open && channel.len < enough && !deadline_passed(deadline)) {
+        if (channel.gather_depth == 0 || enough < channel.gather_depth) { channel.gather_depth = enough; }
+        val waited: condition.WaitStatus = condition.wait_until(?channel.gathered, ?channel.lock, deadline);
+        waiting = sel waited.notified;
+        # the others wait at the depth of the least of them, which may have been this one
+        if (condition.waiter_count(?channel.gathered) == 0) { channel.gather_depth = 0; }
+    }
+
+    val queued: usize = channel.len;
+    mutex.unlock(?channel.lock);
+    leave[T](channel);
+    ret queued;
 }
 
 fun receive_locked[T](channel: *Channel[T]) Status[T] {
@@ -460,6 +626,45 @@ pub fun receive_scoped[T](channel: *Channel[T], scope: *cancel.Scope) Status[T] 
     ret result;
 }
 
+# take one queued value out of its turn, without blocking
+#
+# the values left keep their order. matches runs under the channel's lock, so it
+# must not call into the channel
+# ---
+# channel: channel to take from, open or closed
+# context: caller pointer passed to matches
+# matches: tells whether a queued value is the one wanted
+# ret:     received with the oldest value matches accepts, empty when none is
+#          queued, or invalid for a nil or destroyed channel or a nil matches
+pub fun remove[T](channel: *Channel[T], context: ptr, matches: fun(ptr, *T) bool) Status[T] {
+    if (matches::usize == 0 || !enter[T](channel)) { ret Status[T].invalid{}; }
+    mutex.lock(?channel.lock);
+    var result: Status[T] = Status[T].empty{};
+    var i:      usize     = 0;
+    for (i < channel.len && sel result.empty) {
+        val index: usize = (channel.head + i) % channel.capacity;
+        if (matches(context, ?channel.storage[index])) {
+            result = Status[T].received{channel.storage[index]};
+        }
+        or {
+            i = i + 1;
+        }
+    }
+
+    # the values behind the one taken each move up a slot
+    if (sel result.received) {
+        for (i + 1 < channel.len) {
+            channel.storage[(channel.head + i) % channel.capacity] = channel.storage[(channel.head + i + 1) % channel.capacity];
+            i                                                      = i + 1;
+        }
+        channel.len = channel.len - 1;
+        condition.signal(?channel.writable);
+    }
+    mutex.unlock(?channel.lock);
+    leave[T](channel);
+    ret result;
+}
+
 # close is idempotent and wakes every blocked sender and receiver
 # ---
 # channel: channel to close
@@ -475,6 +680,7 @@ pub fun close[T](channel: *Channel[T]) Transition {
     }
     channel.open = false;
     condition.broadcast(?channel.readable);
+    condition.broadcast(?channel.gathered);
     condition.broadcast(?channel.writable);
     mutex.unlock(?channel.lock);
     leave[T](channel);
@@ -488,12 +694,15 @@ pub fun close[T](channel: *Channel[T]) Transition {
 # channel:         channel to abort
 # output:          caller array that receives the queued values, may be nil when none are queued
 # output_capacity: number of slots in output
-# output_len:      receives the number of values written
+# output_len:      receives the number of values written, 0 when refused
 # ret:             aborted, or invalid for a nil output_len, a nil or destroyed
 #                  channel, or output too small for the queued values, with
 #                  the channel untouched
 pub fun close_abort[T](channel: *Channel[T], output: *T, output_capacity: usize, output_len: *usize) Status[T] {
-    if (output_len == nil || !enter[T](channel)) { ret Status[T].invalid{}; }
+    if (output_len == nil) { ret Status[T].invalid{}; }
+    @output_len = 0;
+    if (!enter[T](channel)) { ret Status[T].invalid{}; }
+
     mutex.lock(?channel.lock);
     if (channel.len > output_capacity || (channel.len > 0 && output == nil)) {
         mutex.unlock(?channel.lock);
@@ -510,6 +719,7 @@ pub fun close_abort[T](channel: *Channel[T], output: *T, output_capacity: usize,
     channel.open = false;
     @output_len  = written;
     condition.broadcast(?channel.readable);
+    condition.broadcast(?channel.gathered);
     condition.broadcast(?channel.writable);
     mutex.unlock(?channel.lock);
     leave[T](channel);
@@ -544,9 +754,10 @@ pub fun is_closed[T](channel: *Channel[T]) bool {
 
 # destruction succeeds only after close, drain, and all waiter exit
 # ---
-# ret: ok once destroyed, invalid for a nil, never-made or already destroyed
-#      channel, open while the channel is open, busy while values, waiters or
-#      in-flight callers remain
+# channel: closed and drained channel
+# ret:     ok once destroyed, invalid for a nil, never-made or already destroyed
+#          channel, open while the channel is open, busy while values, waiters or
+#          in-flight callers remain
 pub fun dnit[T](channel: *Channel[T]) Operation {
     if (channel == nil || !channel.initialized) { ret Operation.err{StateError.invalid{}}; }
     mutex.lock(?channel.lock);
@@ -554,7 +765,8 @@ pub fun dnit[T](channel: *Channel[T]) Operation {
         mutex.unlock(?channel.lock);
         ret Operation.err{StateError.open{}};
     }
-    if (channel.len != 0 || condition.waiter_count(?channel.readable) != 0 || condition.waiter_count(?channel.writable) != 0) {
+    if (channel.len != 0 || condition.waiter_count(?channel.readable) != 0 || condition.waiter_count(?channel.writable) != 0
+        || condition.waiter_count(?channel.gathered) != 0) {
         mutex.unlock(?channel.lock);
         ret Operation.err{StateError.busy{}};
     }
@@ -624,11 +836,53 @@ test channel__immediate_send_receive_close_and_abort_preserve_ownership {
     var value: i64 = 99;
     if (!took(try_receive[i64](?channel), ?value) || value != 10) { ret 4; }
     var rejected:     [3]i64;
-    var rejected_len: usize = 0;
-    if (!is_aborted(close_abort[i64](?channel, (?rejected)::*i64, 3, ?rejected_len)))                    { ret 5; }
-    if (rejected_len != 2 || rejected[0] != 20 || rejected[1] != 30)                                     { ret 6; }
-    if (!is_closed_status(try_send[i64](?channel, 50)) || !is_closed_status(try_receive[i64](?channel))) { ret 7; }
-    if (!made(dnit[i64](?channel)))                                                                      { ret 8; }
+    var rejected_len: usize = 99;
+    if (is_aborted(close_abort[i64](?channel, (?rejected)::*i64, 1, ?rejected_len)) || rejected_len != 0) { ret 9; }
+    if (!is_aborted(close_abort[i64](?channel, (?rejected)::*i64, 3, ?rejected_len)))                     { ret 5; }
+    if (rejected_len != 2 || rejected[0] != 20 || rejected[1] != 30)                                      { ret 6; }
+    if (!is_closed_status(try_send[i64](?channel, 50)) || !is_closed_status(try_receive[i64](?channel)))  { ret 7; }
+    if (!made(dnit[i64](?channel)))                                                                       { ret 8; }
+    ret 0;
+}
+
+#[testing]
+fun is_value(context: ptr, value: *i64) bool {
+    ret @value == @(context::*i64);
+}
+
+test channel__remove_takes_one_value_and_keeps_the_others_in_order {
+    var storage: [4]i64;
+    var channel: Channel[i64];
+    if (!made(make[i64](?channel, (?storage)::*i64, 4))) { ret 1; }
+    # the queued values wrap past the end of the ring
+    var out:  i64 = 0;
+    var next: i64 = 0;
+    for (next < 3) {
+        if (!sent(try_send[i64](?channel, 90 + next)))                   { ret 2; }
+        if (!took(try_receive[i64](?channel), ?out) || out != 90 + next) { ret 3; }
+        next = next + 1;
+    }
+    next = 1;
+    for (next <= 4) {
+        if (!sent(try_send[i64](?channel, next))) { ret 4; }
+        next = next + 1;
+    }
+    var wanted: i64 = 2;
+    if (!took(remove[i64](?channel, (?wanted)::ptr, is_value), ?out) || out != 2) { ret 5; }
+    val again: Status[i64] = remove[i64](?channel, (?wanted)::ptr, is_value);
+    if (!sel again.empty) { ret 6; }
+    # the slot is free again, and a closed channel still gives a value back
+    if (!sent(try_send[i64](?channel, 5))) { ret 7; }
+    val closing: Transition = close[i64](?channel);
+    if (sel closing.err) { ret 8; }
+    wanted = 5;
+    if (!took(remove[i64](?channel, (?wanted)::ptr, is_value), ?out) || out != 5) { ret 9; }
+    if (!took(try_receive[i64](?channel), ?out) || out != 1)                      { ret 10; }
+    if (!took(try_receive[i64](?channel), ?out) || out != 3)                      { ret 11; }
+    if (!took(try_receive[i64](?channel), ?out) || out != 4)                      { ret 12; }
+    if (!made(dnit[i64](?channel)))                                               { ret 13; }
+    val gone: Status[i64] = remove[i64](?channel, (?wanted)::ptr, is_value);
+    if (!sel gone.invalid) { ret 14; }
     ret 0;
 }
 
@@ -729,14 +983,14 @@ test channel__deadline_and_prior_cancellation_reject_without_transfer {
 rec ScopedSendContext {
     channel:   *Channel[i64];
     scope:     *cancel.Scope;
-    entered:   *i64;
+    entered:   *u32;
     cancelled: *i64;
 }
 
 #[testing]
 fun scoped_sender(arg: *u8) {
     val context: *ScopedSendContext = arg::*ScopedSendContext;
-    atomic.store(context.entered, 1);
+    atomic.store_u32(context.entered, 1);
     os.thread_wake(context.entered);
     val status:    Status[i64] = send_scoped[i64](context.channel, context.scope, 2);
     var cancelled: i64         = 0;
@@ -751,13 +1005,13 @@ test channel__cancellation_wakes_a_blocked_sender_without_transferring_its_value
     var scope:          cancel.Scope;
     val err_made_scope: cancel.Operation = cancel.make_root(?scope, opt[time.Instant].none{});
     if (sel err_made_scope.err) { ret 2; }
-    var entered:   i64               = 0;
+    var entered:   u32               = 0;
     var cancelled: i64               = 0;
     var context:   ScopedSendContext = ScopedSendContext{channel: ?channel, scope: ?scope, entered: ?entered, cancelled: ?cancelled};
     var sender:    thread.Thread;
     thread.spawn_with(scoped_sender, (?context)::*u8, ?sender);
     if (sender.tid < 0) { ret 3; }
-    for (atomic.load(?entered) == 0) { os.thread_wait(?entered, 0); }
+    for (atomic.load_u32(?entered) == 0) { os.thread_wait(?entered, 0); }
     # cancel only once the sender waits on the full channel, so the wake runs and not the
     # refused attach. the wait is bounded at 20 seconds and fails instead of hanging
     var polls: usize = 0;
@@ -858,4 +1112,105 @@ test channel__concurrent_producers_and_consumers_lose_no_values_or_wakeups {
     if (atomic.load(?failed) != 0 || atomic.load(?received) != 800 || atomic.load(?sum) != 319600) { ret 4; }
     if (!made(dnit[i64](?channel)))                                                                { ret 5; }
     ret 0;
+}
+
+# takes values until its sum would pass its most
+#[testing]
+rec RunSum {
+    sum:   i64;
+    count: usize;
+    most:  i64;
+}
+
+#[testing]
+fun take_sum(run: *RunSum, slot: *i64) bool {
+    if (run.sum + @slot > run.most) { ret false; }
+    run.sum   = run.sum + @slot;
+    run.count = run.count + 1;
+    ret true;
+}
+
+test channel__receive_run_takes_what_fits_and_leaves_the_rest_queued {
+    var storage:  [4]i64;
+    var channel:  Channel[i64];
+    val err_made: Operation = make[i64](?channel, ?storage[0], 4);
+    if (sel err_made.err) { ret 1; }
+    var value: i64 = 1;
+    for (value <= 4) {
+        val sent: Status[i64] = try_send[i64](?channel, value);
+        if (!sel sent.sent) { ret 2; }
+        value = value + 1;
+    }
+
+    var run:   RunSum  = RunSum{most: 6};
+    val first: Handoff = receive_run_with[i64, RunSum](?channel, ?run, take_sum);
+    if (!sel first.done || run.count != 3 || run.sum != 6 || count[i64](?channel) != 1) { ret 3; }
+    # the oldest value does not fit, and stays
+    val refused: Handoff = receive_run_with[i64, RunSum](?channel, ?run, take_sum);
+    if (!sel refused.full || run.count != 3 || count[i64](?channel) != 1) { ret 4; }
+
+    val res_closed: Transition = close[i64](?channel);
+    if (sel res_closed.err) { ret 5; }
+    run = RunSum{most: 6};
+    val drained: Handoff = receive_run_with[i64, RunSum](?channel, ?run, take_sum);
+    if (!sel drained.done || run.sum != 4) { ret 6; }
+    val closed: Handoff = receive_run_with[i64, RunSum](?channel, ?run, take_sum);
+    if (!sel closed.closed) { ret 7; }
+    val err_gone: Operation = dnit[i64](?channel);
+    if (sel err_gone.err) { ret 8; }
+    val invalid: Handoff = receive_run_with[i64, RunSum](?channel, ?run, take_sum);
+    if (!sel invalid.invalid) { ret 9; }
+}
+
+#[testing]
+rec GatherContext {
+    channel: *Channel[i64];
+    depth:   usize;
+    seen:    i64;
+}
+
+#[testing]
+fun gatherer(arg: *u8) {
+    val context: *GatherContext    = arg::*GatherContext;
+    val res_now: time.InstantClock = time.instant();
+    if (sel res_now.err) { ret; }
+    val until: time.Instant = time.instant_add(res_now.ok, 30 * 1000000000);
+    atomic.store(?context.seen, gather[i64](context.channel, context.depth, until)::i64);
+}
+
+test channel__gather_wakes_at_its_depth_at_the_deadline_and_on_close {
+    var storage:  [4]i64;
+    var channel:  Channel[i64];
+    val err_made: Operation = make[i64](?channel, ?storage[0], 4);
+    if (sel err_made.err) { ret 1; }
+
+    # a deadline already passed answers at once
+    val res_now: time.InstantClock = time.instant();
+    if (sel res_now.err)                           { ret 77; }
+    if (gather[i64](?channel, 2, res_now.ok) != 0) { ret 2; }
+
+    # the second value is what the gatherer waits for, and it takes neither
+    var context:     GatherContext    = GatherContext{channel: ?channel, depth: 2, seen: -1};
+    var waiter:      thread.Thread;
+    val err_started: thread.Operation = thread.spawn_with(gatherer, (?context)::*u8, ?waiter);
+    if (sel err_started.err) { ret 3; }
+    for (condition.waiter_count(?channel.gathered) == 0) { os.sleep(100000); }
+    val one: Status[i64] = try_send[i64](?channel, 1);
+    if (!sel one.sent || atomic.load(?context.seen) != -1) { ret 4; }
+    val two: Status[i64] = try_send[i64](?channel, 2);
+    if (!sel two.sent) { ret 5; }
+    val err_joined: thread.Operation = thread.join(?waiter);
+    if (sel err_joined.err)                                           { ret 6; }
+    if (atomic.load(?context.seen) != 2 || channel.gather_depth != 0) { ret 7; }
+
+    # one that waits for more than the channel holds is let go by the close
+    context.depth = 9;
+    context.seen  = -1;
+    val err_again: thread.Operation = thread.spawn_with(gatherer, (?context)::*u8, ?waiter);
+    if (sel err_again.err) { ret 8; }
+    for (condition.waiter_count(?channel.gathered) == 0) { os.sleep(100000); }
+    val res_closed: Transition = close[i64](?channel);
+    if (sel res_closed.err) { ret 9; }
+    val err_over: thread.Operation = thread.join(?waiter);
+    if (sel err_over.err || atomic.load(?context.seen) != 2) { ret 10; }
 }

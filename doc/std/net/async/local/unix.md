@@ -16,15 +16,15 @@ Uses types from [`std.allocator`](../../../allocator.md), [`std.net.async.readin
 | [`create_connect`](#create_connect) | create a nonblocking local stream socket to connect to an endpoint |
 | [`cleanup_listener`](#cleanup_listener) | remove a listener's socket file when it is still the node the listener bound |
 | [`rename_listener`](#rename_listener) | move a listener's socket file to another path |
-| [`close_resource`](#close_resource) | close a native socket outside any operation |
 | [`detach`](#detach) | give up a socket with nothing queued on it, so another backend can take it: its registration and record go and the socket stays open |
 | [`submit_accept`](#submit_accept) | queue an accept on a listening socket |
 | [`submit_connect`](#submit_connect) | queue a connect of a socket to a local endpoint |
 | [`submit_read`](#submit_read) | queue a read into a borrowed buffer |
 | [`submit_readable`](#submit_readable) | queue a wait for the stream to be readable, reading nothing |
 | [`submit_write`](#submit_write) | queue a write from a borrowed buffer |
+| [`submit_send_file`](#submit_send_file) | queue a send of part of a file |
 | [`submit_shutdown_write`](#submit_shutdown_write) | queue a shutdown of the write side, behind the writes already queued |
-| [`submit_close`](#submit_close) | queue a close, which closes the native socket once its queued writes finish |
+| [`submit_close`](#submit_close) | queue a close, which cancels every queued operation and closes the native socket |
 
 ---
 
@@ -41,7 +41,12 @@ tables grow on demand and the resource map rehashes with them
 
 | Parameter | |
 | :--- | :--- |
-| `a` | where the tables, the resource map and the completion batch come from; the backend keeps a copy, so a's context must outlive it |
+| `backend` | the backend to initialize |
+| `queue` | the runtime's queue, borrowed |
+| `a` | where the tables, the resource map and the completion batch come from. the backend keeps a copy, so a's context must outlive it |
+| `initial` | the records each table starts with |
+| `source_id` | the runtime's id for this driver, never 0 |
+| **returns** | 0, or a negative native error |
 
 ### create_connect
 
@@ -84,20 +89,6 @@ move a listener's socket file to another path
 | `replacement` | the new endpoint |
 | **returns** | 0, EEXIST when the new path is taken, EBUSY when the old path is not the listener's node, or a negative native error |
 
-### close_resource
-
-```mach
-pub fun close_resource(backend: *std.net.async.readiness.Backend, resource: usize) i64
-```
-
-close a native socket outside any operation
-
-| Parameter | |
-| :--- | :--- |
-| `backend` | unused |
-| `resource` | the native socket |
-| **returns** | 0, or a negative native error |
-
 ### detach
 
 ```mach
@@ -109,6 +100,7 @@ its registration and record go and the socket stays open
 
 | Parameter | |
 | :--- | :--- |
+| `backend` | the backend |
 | `resource_value` | the socket to give up |
 | **returns** | 0, EBUSY while an operation or a close is queued on it, or the native refusal to deregister, which leaves the record as it was |
 
@@ -198,6 +190,25 @@ queue a write from a borrowed buffer
 | `token` | receives the operation's token |
 | **returns** | 0 once queued, or a negative native error |
 
+### submit_send_file
+
+```mach
+pub fun submit_send_file(backend: *std.net.async.readiness.Backend, resource_value: usize, file: i32, offset: u64, length: usize, context: u64, token: *std.net.async.types.Token) i64
+```
+
+queue a send of part of a file
+
+| Parameter | |
+| :--- | :--- |
+| `backend` | the backend |
+| `resource_value` | the native socket |
+| `file` | the open file, borrowed until the operation completes |
+| `offset` | where in the file to start, at most the largest i64 |
+| `length` | bytes to send |
+| `context` | the caller's context, carried to the completion |
+| `token` | receives the operation's token |
+| **returns** | 0 once queued, or a negative native error |
+
 ### submit_shutdown_write
 
 ```mach
@@ -220,7 +231,7 @@ queue a shutdown of the write side, behind the writes already queued
 pub fun submit_close(backend: *std.net.async.readiness.Backend, resource_value: usize, context: u64, token: *std.net.async.types.Token) i64
 ```
 
-queue a close, which closes the native socket once its queued writes finish
+queue a close, which cancels every queued operation and closes the native socket
 
 | Parameter | |
 | :--- | :--- |
@@ -240,6 +251,7 @@ queue a close, which closes the native socket once its queued writes finish
 | `Backend` | `rec` | [`std.net.async.readiness.Backend`](../readiness.md#backend) | a readiness backend: the native queue, the tables and the finished queue |
 | `aliases` | `fun` | [`std.net.async.readiness.aliases`](../readiness.md#aliases) | whether a caller range overlaps memory the backend owns |
 | `cancel` | `fun` | [`std.net.async.readiness.cancel`](../readiness.md#cancel) | cancel an operation |
+| `close_resource` | `fun` | [`std.net.async.readiness.close_resource`](../readiness.md#close_resource) | close a socket outside any operation |
 | `flush` | `fun` | [`std.net.async.readiness.flush`](../readiness.md#flush) | publish the finished operations without waiting |
 | `dispatch` | `fun` | [`std.net.async.readiness.dispatch`](../readiness.md#dispatch) | handle one event the runtime's shared queue delivered |
 | `poll` | `fun` | [`std.net.async.readiness.poll`](../readiness.md#poll) | one thread owns poll and completion retrieval |

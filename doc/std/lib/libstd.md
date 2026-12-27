@@ -20,12 +20,14 @@ Source: [`src/lib/libstd.mach`](../../../src/lib/libstd.mach)
 | `char` | `module` | [`std.types.char`](../types/char.md) | ascii character classification and case conversion over single bytes |
 | `size` | `module` | [`std.types.size`](../types/size.md) | pointer-width-sized integer types |
 | `string` | `module` | [`std.types.string`](../types/string.md) | null-terminated string queries and allocating constructors |
-| `view` | `module` | [`std.types.view`](../types/view.md) | a length-counted view over a sub-range of a larger buffer, and the searches over byte spans |
+| `view` | `module` | [`std.types.view`](../types/view.md) | a length-counted view over a sub-range of a larger buffer, its comparisons, and the searches over byte spans |
 | `path` | `module` | [`std.types.path`](../types/path.md) | path manipulation helpers |
 | `slice` | `module` | [`std.collections.slice`](../collections/slice.md) | slice over a contiguous sequence of elements |
 | `vector` | `module` | [`std.collections.vector`](../collections/vector.md) | resizable dynamic array backed by an allocator |
 | `sized_vector` | `module` | [`std.collections.sized_vector`](../collections/sized_vector.md) | resizable dynamic array with a length and capacity of a chosen integer type |
 | `map` | `module` | [`std.collections.map`](../collections/map.md) | open addressing over groups of eight control bytes |
+| `ordered_map` | `module` | [`std.collections.ordered_map`](../collections/ordered_map.md) | a list of entries found by key, kept in the order they were added |
+| `index` | `module` | [`std.collections.index`](../collections/index.md) | hashes over the positions of a list the caller owns |
 | `natural` | `module` | [`std.collections.natural`](../collections/natural.md) | the natural order, equality and hash of a type, resolved at compile time |
 | `sort` | `module` | [`std.collections.sort`](../collections/sort.md) | in-place sorting, searching, and array utilities |
 | `set` | `module` | [`std.collections.set`](../collections/set.md) | hash set backed by Map |
@@ -34,7 +36,7 @@ Source: [`src/lib/libstd.mach`](../../../src/lib/libstd.mach)
 | `heap` | `module` | [`std.collections.heap`](../collections/heap.md) | binary heap (priority queue) |
 | `allocator` | `module` | [`std.allocator`](../allocator.md) | generic allocator interface and utilities |
 | `arena` | `module` | [`std.allocator.arena`](../allocator/arena.md) | arena allocator implementation |
-| `bump` | `module` | [`std.allocator.bump`](../allocator/bump.md) | brk-based bump allocator |
+| `bump` | `module` | [`std.allocator.bump`](../allocator/bump.md) | bump allocator over page mappings of its own |
 | `fixed` | `module` | [`std.allocator.fixed`](../allocator/fixed.md) | fixed-buffer bump allocator |
 | `allocator_heap` | `module` | [`std.allocator.heap`](../allocator/heap.md) | `heap` is taken by the binary heap in collections |
 | `page` | `module` | [`std.allocator.page`](../allocator/page.md) | page allocator adapter |
@@ -46,10 +48,13 @@ Source: [`src/lib/libstd.mach`](../../../src/lib/libstd.mach)
 | `writer` | `module` | [`std.io.writer`](../io/writer.md) | generic writer interface |
 | `reader` | `module` | [`std.io.reader`](../io/reader.md) | generic reader interface |
 | `handle` | `module` | [`std.io.handle`](../io/handle.md) | opaque native-width resource handles |
+| `stream` | `module` | [`std.io.stream`](../io/stream.md) | open files and the standard streams |
 | `io_error` | `module` | [`std.io.error`](../io/error.md) | normalized I/O errors with target detail and operation context |
 | `file` | `module` | [`std.io.file`](../io/file.md) | bounded asynchronous and handle-relative file operations |
 | `io_runtime` | `module` | [`std.io.runtime`](../io/runtime.md) | bounded portable operation-completion ownership |
 | `io_lifecycle` | `module` | [`std.io.lifecycle`](../io/lifecycle.md) | shared resource close and drain state |
+| `io_route` | `module` | [`std.io.route`](../io/route.md) | routing completions to whoever submitted the operation |
+| `io_wake` | `module` | [`std.io.wake`](../io/wake.md) | waking the owners a thread runs |
 | `filesystem` | `module` | [`std.filesystem`](../filesystem.md) | filesystem access over the platform namespace |
 | `fs_transaction` | `module` | [`std.filesystem.transaction`](../filesystem/transaction.md) | cooperative filesystem publication with explicit session ownership |
 | `fs_watch` | `module` | [`std.filesystem.watch`](../filesystem/watch.md) | notices that a directory's names or a file changed, without polling |
@@ -84,6 +89,7 @@ Source: [`src/lib/libstd.mach`](../../../src/lib/libstd.mach)
 | `time` | `module` | [`std.chrono.time`](../chrono/time.md) | wall-clock time and monotonic instants with nanosecond precision |
 | `date` | `module` | [`std.chrono.date`](../chrono/date.md) | calendar date and datetime types with civil date math |
 | `chrono_format` | `module` | [`std.chrono.format`](../chrono/format.md) | date and time formatting and reading |
+| `monotonic` | `module` | [`std.chrono.monotonic`](../chrono/monotonic.md) | the monotonic clock as a program that schedules reads it, which a test can stop |
 | `hex` | `module` | [`std.encoding.hex`](../encoding/hex.md) | hexadecimal encoding and decoding |
 | `leb128` | `module` | [`std.encoding.leb128`](../encoding/leb128.md) | little-endian base 128 variable-length integers |
 | `binary` | `module` | [`std.encoding.binary`](../encoding/binary.md) | binary encoding with explicit byte order |
@@ -95,6 +101,7 @@ Source: [`src/lib/libstd.mach`](../../../src/lib/libstd.mach)
 | `rand` | `module` | [`std.rand`](../rand.md) | pseudorandom number generation (xoshiro256**) |
 | `env` | `module` | [`std.process.env`](../process/env.md) | environment variable access |
 | `exec` | `module` | [`std.process.exec`](../process/exec.md) | process spawning and management |
+| `pty` | `module` | [`std.process.pty`](../process/pty.md) | portable pseudo-terminal (PTY) process spawning and control |
 | `events` | `module` | [`std.process.events`](../process/events.md) | portable process lifecycle events |
 | `ip` | `module` | [`std.net.ip`](../net/ip.md) | IP address types and utilities |
 | `socket` | `module` | [`std.net.socket`](../net/socket.md) | portable socket creation, options, and endpoint queries |

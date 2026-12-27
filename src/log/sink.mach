@@ -4,6 +4,7 @@
 use io_error: std.io.error;
 use std.io.writer;
 use std.io.writer.WriteError;
+#[testing]
 use std.sync.atomic;
 use std.system.capability;
 use std.types.bool.bool;
@@ -13,19 +14,28 @@ use std.types.error.err;
 use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
-#[testing]
 use std.types.string.str;
 #[testing]
+use std.types.string.str_equals;
+#[testing]
 use std.types.string.str_len;
+#[testing]
+use std.types.view.view;
+#[testing]
+use std.types.view.view_eq_str;
 
 $if (capability.HAS_CLOCK && capability.HAS_FILES && capability.HAS_THREADS) {
-    use std.filesystem;
+    use std.chrono.duration;
+    use std.chrono.time;
+    use std.io.stream;
     use std.log.record;
+    use std.log.ring;
+    #[testing]
+    use std.memory;
     use std.sync.channel;
     use std.sync.condition;
     use std.sync.mutex;
     use std.sync.thread;
-    #[testing]
     use std.system.os;
 }
 $or {
@@ -38,11 +48,11 @@ $or {
 #               never made
 # contract:     the delivery contract's parameters are inconsistent
 # malformed:    an adapter's report broke the delivery contract
-# clock:        the logger's clock could not be sampled; nothing was published
-# encode:       the record could not be encoded; nothing was published
-# too_large:    the record exceeds the contract's max_record; payload is its
+# clock:        the logger's clock could not be sampled. nothing was published
+# encode:       the record could not be encoded. nothing was published
+# too_large:    the record exceeds the contract's max_record. payload is its
 #               size and nothing was published
-# write:        the adapter's write failed; payload carries the persisted
+# write:        the adapter's write failed. payload carries the persisted
 #               prefix and the cause
 # queue_full:   the bounded queue had no capacity under OVERLOAD_REJECT_NEW
 # queue_closed: the queue no longer accepts records
@@ -68,25 +78,51 @@ pub tag SinkError: u8 {
     thread: thread.ThreadError;
 }
 
+# a static description of a failed sink, logger or publication
+# ---
+# e:   the error
+# ret: static text
+pub fun message(e: SinkError) str {
+    if (sel e.invalid)   { ret "invalid log sink or argument"; }
+    or (sel e.contract)  { ret "inconsistent log delivery contract"; }
+    or (sel e.malformed) { ret "log adapter broke its delivery contract"; }
+    or (sel e.clock) {
+        if (sel e.clock.read) { ret os.message(e.clock.read); }
+        ret "invalid log clock";
+    }
+    or (sel e.encode)       { ret "log record could not be encoded"; }
+    or (sel e.too_large)    { ret "log record is too large"; }
+    or (sel e.write)        { ret writer.message(e.write); }
+    or (sel e.queue_full)   { ret "log queue is full"; }
+    or (sel e.queue_closed) { ret "log queue is closed"; }
+    or (sel e.open)         { ret "log queue is still open"; }
+    or (sel e.unjoined)     { ret "log queue is not joined"; }
+    or (sel e.busy)         { ret "log queue is still in use"; }
+    or (sel e.queue)        { ret "log queue refused the operation"; }
+    ret thread.message(e.thread);
+}
+
 # a made sink, or why it could not be made
 pub def Created: res[Sink, SinkError];
 # a state operation's outcome
 pub def Operation: err[SinkError];
-# an abort's outcome: the undelivered records transferred to the caller
+# an abort's outcome: how many undelivered records are the caller's
 pub def Aborted: res[usize, SinkError];
+# a record read back from an aborted queue: its length, or none when all are read
+pub def Taken: res[opt[usize], SinkError];
 
 val QUEUE_JOIN_OPEN:   i64 = 0;
 val QUEUE_JOINING:     i64 = 1;
 val QUEUE_JOINED:      i64 = 2;
 val QUEUE_JOIN_FAILED: i64 = 3;
 
-# the outcome of one publication; the cases that failed carry their cause
+# the outcome of one publication. the cases that failed carry their cause
 # ---
 # persisted:  every offered byte was confirmed by the adapter
 # partial:    the adapter confirmed a prefix and then stalled or failed
-# failed:     the adapter failed; the confirmed prefix may be zero
+# failed:     the adapter failed. the confirmed prefix may be zero
 # rejected:   nothing was accepted (too large, queue full or closed, or an
-#             encoding refusal); the caller retains the record
+#             encoding refusal). the caller retains the record
 # dropped:    the queue discarded the record under OVERLOAD_DROP_NEW
 # enqueued:   the queue accepted the record for later publication
 # suppressed: the record was below the level and never encoded
@@ -102,6 +138,11 @@ pub tag WriteStatus: u8 {
 
 # offered is the full logical size before truncation
 # persisted is the byte count confirmed by the adapter
+# ---
+# status:    how the publication ended
+# offered:   bytes of the whole record
+# persisted: bytes the adapter confirmed
+# truncated: the record was shortened
 pub rec WriteReport {
     status:    WriteStatus;
     offered:   usize;
@@ -109,15 +150,18 @@ pub rec WriteReport {
     truncated: bool;
 }
 
+# whether a publication is written by its caller or handed to a queue
 pub def Delivery: u8;
 pub val DELIVERY_DIRECT:         Delivery = 0;
 pub val DELIVERY_BOUNDED_QUEUED: Delivery = 1;
 
+# what a full queue does with another record
 pub def OverloadPolicy: u8;
 pub val OVERLOAD_REJECT_NEW: OverloadPolicy = 0;
 pub val OVERLOAD_DROP_NEW:   OverloadPolicy = 1;
 pub val OVERLOAD_BLOCK:      OverloadPolicy = 2;
 
+# what a sink writes to
 pub def AdapterKind: u8;
 pub val ADAPTER_CONSOLE: AdapterKind = 0;
 pub val ADAPTER_PIPE:    AdapterKind = 1;
@@ -126,6 +170,19 @@ pub val ADAPTER_CUSTOM:  AdapterKind = 3;
 
 # target_atomic_limit is zero when the target offers no cross-process limit
 # every direct adapter still serializes callbacks within this process
+# ---
+# delivery:            direct or queued
+# max_record:          bytes a record may take
+# oversize:            what happens to a longer one
+# adapter:             what the sink writes to
+# target_atomic_limit: bytes the target keeps whole across processes, 0 for none
+# queue_capacity:      records a queued sink holds, 0 for one that holds bytes
+# overload:            what a full queue does
+# batch:               bytes of whole records a queue may hand over in one
+#                      publication, 0 for a record at a time
+# queue_bytes:         bytes of records a queued sink holds, each taking
+#                      QUEUED_OVERHEAD beside its own, 0 for one that holds a
+#                      number of them
 pub rec Contract {
     delivery:            Delivery;
     max_record:          usize;
@@ -134,12 +191,19 @@ pub rec Contract {
     target_atomic_limit: usize;
     queue_capacity:      usize;
     overload:            OverloadPolicy;
+    batch:               usize;
+    queue_bytes:         usize;
 }
 
+# a custom sink's publish callback: its context and the encoded record
 pub def PublishFun: fun(ptr, *u8, usize) WriteReport;
 
 # sink ctx is borrowed and must outlive every publish
 # publish callbacks must consume or copy the borrowed bytes before returning
+# ---
+# ctx:        what fn_publish takes
+# fn_publish: publishes one record, or as many whole ones as contract.batch allows
+# contract:   what the sink promises
 pub rec Sink {
     ctx:        ptr;
     fn_publish: PublishFun;
@@ -150,6 +214,12 @@ pub rec Sink {
 # reinitialization requires every current publication to stop first
 # existing sinks retarget to the new adapter but retain their copied contract and must be discarded
 # direct owns no resources and requires no destruction
+# ---
+# lock:        serializes the callback
+# adapter_ctx: what fn_write takes
+# fn_write:    the adapter's publish
+# writer:      the writer a writer adapter feeds
+# initialized: an adapter has been set
 pub rec Direct {
     lock:        mutex.Mutex;
     adapter_ctx: ptr;
@@ -158,7 +228,11 @@ pub rec Direct {
     initialized: bool;
 }
 
-# one encoded record held in a queued sink's storage
+# bytes a record takes in a queued sink's storage beside its own
+pub val QUEUED_OVERHEAD: usize = ring.OVERHEAD;
+
+# the storage queued and queued_with_config take for one record, as long as the
+# longest they accept, and one record queued_close_abort hands back
 # ---
 # data: the record's bytes
 # len:  how many bytes of data are used
@@ -175,8 +249,9 @@ pub rec QueuedRecord {
 # failed:    records the downstream sink failed or refused
 # rejected:  records the queue refused
 # dropped:   records the queue discarded under OVERLOAD_DROP_NEW
-# aborted:   records handed back by queued_close_abort
-# last:      the report of the latest downstream publication
+# aborted:   records an abort kept from the downstream sink
+# last:      the report of the latest downstream publication, which covers every
+#            record written in it
 pub rec QueueStats {
     enqueued:  usize;
     persisted: usize;
@@ -188,23 +263,60 @@ pub rec QueueStats {
     last:      WriteReport;
 }
 
-# queued and its caller-owned records remain stable through join
+# what a queue's worker is doing, which tells a sender whether to wake it
+def WorkerState: u8;
+# taking or publishing records
+val WORKER_BUSY: WorkerState = 0;
+# asleep until there is a record
+val WORKER_IDLE: WorkerState = 1;
+# asleep until the queue is half full
+val WORKER_GATHERING: WorkerState = 2;
+
+# queued and its caller-owned storage remain stable through join
+#
+# prepare it with queued_bytes and release it with queued_dnit. the fields are
+# internal
+# ---
+# records:     records awaiting the worker
+# capacity:    how many records may wait, 0 for as many as fit
+# line:        where the worker puts the records it publishes, nil for its stack
+# downstream:  the sink the worker publishes to
+# worker:      the worker thread
+# max_record:  bytes a record may take
+# batch:       bytes several records may take together in one publication
+# overload:    what a full queue does
+# stats:       the counters, and the latest publication's report
+# lock:        guards every field
+# readable:    signalled when the worker has something to wake for
+# writable:    signalled when room or a turn frees
+# joined:      signalled when the join settles
+# tickets:     turns given out to senders that wait for room
+# turn:        the ticket whose turn it is, tickets when none waits
+# state:       what the worker is doing
+# open:        records are accepted
+# aborted:     the records left are the caller's, and the worker takes no more
+# initialized: true between queued_bytes and queued_dnit
+# join_state:  how far the join has got
+# join_error:  why the join failed
 pub rec Queued {
-    queue:       channel.Channel[QueuedRecord];
+    records:     ring.Ring;
+    capacity:    usize;
+    line:        *u8;
     downstream:  *Sink;
     worker:      thread.Thread;
+    max_record:  usize;
+    batch:       usize;
     overload:    OverloadPolicy;
-    enqueued:    i64;
-    persisted:   i64;
-    partial:     i64;
-    failed:      i64;
-    rejected:    i64;
-    dropped:     i64;
-    aborted:     i64;
-    last:        WriteReport;
+    stats:       QueueStats;
     lock:        mutex.Mutex;
-    state_lock:  mutex.Mutex;
+    readable:    condition.Condition;
+    writable:    condition.Condition;
     joined:      condition.Condition;
+    tickets:     usize;
+    turn:        usize;
+    state:       WorkerState;
+    open:        bool;
+    aborted:     bool;
     initialized: bool;
     join_state:  i64;
     join_error:  thread.ThreadError;
@@ -287,6 +399,9 @@ pub fun suppressed() WriteReport {
 }
 
 # the cause carried by a report, or none for the cases that have no failure
+# ---
+# r:   the report
+# ret: its failure, or none
 pub fun cause(r: WriteReport) opt[SinkError] {
     if (sel r.status.partial)  { ret opt[SinkError].some{r.status.partial}; }
     if (sel r.status.failed)   { ret opt[SinkError].some{r.status.failed}; }
@@ -299,7 +414,11 @@ fun malformed(len: usize) WriteReport {
 }
 
 # fold a writer outcome into a report: the persisted prefix is kept and the
-# writer's failure is the cause; a short accept is the stalled prefix
+# writer's failure is the cause. a short accept is the stalled prefix
+# ---
+# len:     bytes of the record
+# outcome: what the writer answered
+# ret:     the report
 pub fun report_write(len: usize, outcome: res[usize, WriteError]) WriteReport {
     if (sel outcome.ok) {
         val written: usize = outcome.ok;
@@ -316,22 +435,24 @@ pub fun report_write(len: usize, outcome: res[usize, WriteError]) WriteReport {
 # tell whether a delivery contract is consistent
 # ---
 # contract: the contract to check
-# ret:      true when every enum is known, max_record is nonzero, within MAX_RECORD_BYTES
-#           and can hold a truncated line under OVERSIZE_TRUNCATE, and queue_capacity is
-#           zero exactly for direct delivery
+# ret:      true when every enum is known, max_record is nonzero and can hold a
+#           truncated line under OVERSIZE_TRUNCATE, and a queued contract, and no
+#           direct one, has either queue_capacity or queue_bytes
 pub fun contract_valid(contract: Contract) bool {
     if (contract.delivery > DELIVERY_BOUNDED_QUEUED)                                                       { ret false; }
-    if (contract.max_record == 0 || contract.max_record > record.MAX_RECORD_BYTES)                         { ret false; }
+    if (contract.max_record == 0)                                                                          { ret false; }
     if (contract.oversize > record.OVERSIZE_TRUNCATE)                                                      { ret false; }
     if (contract.oversize == record.OVERSIZE_TRUNCATE && contract.max_record < record.MIN_TRUNCATED_BYTES) { ret false; }
     if (contract.adapter > ADAPTER_CUSTOM)                                                                 { ret false; }
     if (contract.overload > OVERLOAD_BLOCK)                                                                { ret false; }
-    if (contract.delivery == DELIVERY_DIRECT && contract.queue_capacity != 0)                              { ret false; }
-    if (contract.delivery == DELIVERY_BOUNDED_QUEUED && contract.queue_capacity == 0)                      { ret false; }
-    ret true;
+
+    val by_count: bool = contract.queue_capacity != 0;
+    val by_bytes: bool = contract.queue_bytes != 0;
+    if (contract.delivery == DELIVERY_DIRECT) { ret !by_count && !by_bytes; }
+    ret by_count != by_bytes;
 }
 
-fun direct_contract(max_record: usize, oversize: record.OversizePolicy, adapter: AdapterKind, target_atomic_limit: usize) res[Contract, SinkError] {
+fun direct_contract(max_record: usize, oversize: record.OversizePolicy, adapter: AdapterKind, target_atomic_limit: usize, batch: usize) res[Contract, SinkError] {
     val contract: Contract = Contract{
         delivery:            DELIVERY_DIRECT,
         max_record:          max_record,
@@ -340,12 +461,21 @@ fun direct_contract(max_record: usize, oversize: record.OversizePolicy, adapter:
         target_atomic_limit: target_atomic_limit,
         queue_capacity:      0,
         overload:            OVERLOAD_REJECT_NEW,
+        batch:               batch,
     };
     if (!contract_valid(contract)) { ret res[Contract, SinkError].err{SinkError.contract{}}; }
     ret res[Contract, SinkError].ok{contract};
 }
 
-# describe a bounded queued delivery contract
+# describe the delivery contract of a queue that holds a number of records
+# ---
+# max_record:          bytes a record may take
+# oversize:            what happens to a longer one
+# capacity:            records the queue holds
+# overload:            what a full queue does
+# adapter:             what the downstream writes to
+# target_atomic_limit: bytes the target keeps whole, 0 for none
+# ret:                 the contract, or why it is refused
 pub fun queued_contract(max_record: usize, oversize: record.OversizePolicy, capacity: usize, overload: OverloadPolicy, adapter: AdapterKind, target_atomic_limit: usize) res[Contract, SinkError] {
     val contract: Contract = Contract{
         delivery:            DELIVERY_BOUNDED_QUEUED,
@@ -361,6 +491,11 @@ pub fun queued_contract(max_record: usize, oversize: record.OversizePolicy, capa
 }
 
 # construct a sink from an implementation and a validated contract
+# ---
+# ctx:        what fn_publish takes
+# fn_publish: publishes one record
+# contract:   what the sink promises
+# ret:        the sink, or why it is refused
 pub fun make(ctx: ptr, fn_publish: PublishFun, contract: Contract) Created {
     if (fn_publish::usize == 0)    { ret Created.err{SinkError.invalid{}}; }
     if (!contract_valid(contract)) { ret Created.err{SinkError.contract{}}; }
@@ -376,11 +511,17 @@ pub fun make(ctx: ptr, fn_publish: PublishFun, contract: Contract) Created {
 #       too_large past the contract's max_record, failed with malformed when the
 #       adapter's report breaks the contract
 pub fun publish(sink: *Sink, data: *u8, len: usize) WriteReport {
-    if (sink == nil || sink.fn_publish::usize == 0 || !contract_valid(sink.contract)) {
+    if (sink == nil) { ret failed(len, 0, SinkError.invalid{}); }
+    ret publish_within(sink, data, len, sink.contract.max_record);
+}
+
+# publish up to most bytes, which are one record or a batch of whole ones
+fun publish_within(sink: *Sink, data: *u8, len: usize, most: usize) WriteReport {
+    if (sink.fn_publish::usize == 0 || !contract_valid(sink.contract)) {
         ret failed(len, 0, SinkError.invalid{});
     }
-    if (len > 0 && data == nil)         { ret failed(len, 0, SinkError.invalid{}); }
-    if (len > sink.contract.max_record) { ret rejected(len, SinkError.too_large{len}); }
+    if (len > 0 && data == nil) { ret failed(len, 0, SinkError.invalid{}); }
+    if (len > most)             { ret rejected(len, SinkError.too_large{len}); }
     val result: WriteReport = sink.fn_publish(sink.ctx, data, len);
     if (sink.contract.delivery == DELIVERY_DIRECT) { ret validate_direct(result, len); }
     if (!validate_queued(result, len))             { ret malformed(len); }
@@ -458,9 +599,17 @@ fun direct_sink(direct: *Direct, contract: Contract) Created {
 
 # ctx is borrowed and must outlive direct and every sink created from it
 # the custom callback is serialized by direct before each invocation
+# ---
+# direct:              the state to initialize
+# ctx:                 what fn_write takes
+# fn_write:            publishes one record
+# max_record:          bytes a record may take
+# oversize:            what happens to a longer one
+# target_atomic_limit: bytes the target keeps whole, 0 for none
+# ret:                 the sink over direct, or why it is refused
 pub fun custom(direct: *Direct, ctx: ptr, fn_write: PublishFun, max_record: usize, oversize: record.OversizePolicy, target_atomic_limit: usize) Created {
     if (direct == nil || fn_write::usize == 0) { ret Created.err{SinkError.invalid{}}; }
-    val res_direct_contract: res[Contract, SinkError] = direct_contract(max_record, oversize, ADAPTER_CUSTOM, target_atomic_limit);
+    val res_direct_contract: res[Contract, SinkError] = direct_contract(max_record, oversize, ADAPTER_CUSTOM, target_atomic_limit, 0);
     if (sel res_direct_contract.err) { ret Created.err{res_direct_contract.err}; }
     custom_make(direct, ctx, fn_write);
     ret direct_sink(direct, res_direct_contract.ok);
@@ -468,32 +617,51 @@ pub fun custom(direct: *Direct, ctx: ptr, fn_write: PublishFun, max_record: usiz
 
 # the writer value is copied while its ctx remains borrowed for every sink created from direct
 # io writers report a failed call or a partial successful call
+# ---
+# direct:              the state to initialize
+# output:              the writer to feed
+# max_record:          bytes a record may take
+# oversize:            what happens to a longer one
+# target_atomic_limit: bytes the target keeps whole, 0 for none
+# ret:                 the sink over direct, or why it is refused
 pub fun from_writer(direct: *Direct, output: writer.Writer, max_record: usize, oversize: record.OversizePolicy, target_atomic_limit: usize) Created {
     if (direct == nil) { ret Created.err{SinkError.invalid{}}; }
-    val res_direct_contract: res[Contract, SinkError] = direct_contract(max_record, oversize, ADAPTER_CUSTOM, target_atomic_limit);
+    val res_direct_contract: res[Contract, SinkError] = direct_contract(max_record, oversize, ADAPTER_CUSTOM, target_atomic_limit, 0);
     if (sel res_direct_contract.err) { ret Created.err{res_direct_contract.err}; }
     writer_make(direct, output);
     ret direct_sink(direct, res_direct_contract.ok);
 }
 
 # consoles guarantee one in-process callback but no cross-process byte limit
+# ---
+# direct:     the state to initialize
+# stderr:     standard error rather than standard output
+# max_record: bytes a record may take
+# oversize:   what happens to a longer one
+# ret:        the sink over direct, or why it is refused
 pub fun console(direct: *Direct, stderr: bool, max_record: usize, oversize: record.OversizePolicy) Created {
     if (direct == nil) { ret Created.err{SinkError.invalid{}}; }
-    var file: filesystem.File = filesystem.STDOUT;
-    if (stderr) { file = filesystem.STDERR; }
-    val res_direct_contract: res[Contract, SinkError] = direct_contract(max_record, oversize, ADAPTER_CONSOLE, 0);
+    var file: stream.File = stream.STDOUT;
+    if (stderr) { file = stream.STDERR; }
+    val res_direct_contract: res[Contract, SinkError] = direct_contract(max_record, oversize, ADAPTER_CONSOLE, 0, pipe_target_atomic_limit());
     if (sel res_direct_contract.err) { ret Created.err{res_direct_contract.err}; }
-    writer_make(direct, filesystem.writer(file));
+    writer_make(direct, stream.writer(file));
     ret direct_sink(direct, res_direct_contract.ok);
 }
 
 # the caller owns the file handle and closes it only after sink use stops
 # regular files guarantee one in-process callback but no cross-process limit
-pub fun file(direct: *Direct, output: filesystem.File, max_record: usize, oversize: record.OversizePolicy) Created {
+# ---
+# direct:     the state to initialize
+# output:     the open file
+# max_record: bytes a record may take
+# oversize:   what happens to a longer one
+# ret:        the sink over direct, or why it is refused
+pub fun file(direct: *Direct, output: stream.File, max_record: usize, oversize: record.OversizePolicy) Created {
     if (direct == nil) { ret Created.err{SinkError.invalid{}}; }
-    val res_direct_contract: res[Contract, SinkError] = direct_contract(max_record, oversize, ADAPTER_FILE, 0);
+    val res_direct_contract: res[Contract, SinkError] = direct_contract(max_record, oversize, ADAPTER_FILE, 0, pipe_target_atomic_limit());
     if (sel res_direct_contract.err) { ret Created.err{res_direct_contract.err}; }
-    writer_make(direct, filesystem.writer(output));
+    writer_make(direct, stream.writer(output));
     ret direct_sink(direct, res_direct_contract.ok);
 }
 
@@ -511,113 +679,356 @@ pub fun pipe_target_atomic_limit() usize {
 # darwin exposes the posix minimum of 512 bytes through this contract
 # windows anonymous byte pipes publish once but expose no portable byte limit
 # the caller owns the pipe handle and closes it only after sink use stops
-pub fun pipe(direct: *Direct, output: filesystem.File, max_record: usize, oversize: record.OversizePolicy) Created {
+# ---
+# direct:     the state to initialize
+# output:     the pipe's write end
+# max_record: bytes a record may take
+# oversize:   what happens to a longer one
+# ret:        the sink over direct, or why it is refused
+pub fun pipe(direct: *Direct, output: stream.File, max_record: usize, oversize: record.OversizePolicy) Created {
     if (direct == nil) { ret Created.err{SinkError.invalid{}}; }
-    val res_direct_contract: res[Contract, SinkError] = direct_contract(max_record, oversize, ADAPTER_PIPE, pipe_target_atomic_limit());
+    val res_direct_contract: res[Contract, SinkError] = direct_contract(max_record, oversize, ADAPTER_PIPE, pipe_target_atomic_limit(), pipe_target_atomic_limit());
     if (sel res_direct_contract.err) { ret Created.err{res_direct_contract.err}; }
-    writer_make(direct, filesystem.writer(output));
+    writer_make(direct, stream.writer(output));
     ret direct_sink(direct, res_direct_contract.ok);
 }
 
-fun queued_result(status: channel.Status[QueuedRecord], len: usize, overload: OverloadPolicy) WriteReport {
-    if (sel status.sent) { ret enqueued(len); }
-    if (sel status.full) {
-        if (overload == OVERLOAD_DROP_NEW) { ret dropped(len); }
+# whether a queue has room for one more record of some length
+fun queue_has_room(queued: *Queued, len: usize) bool {
+    ret (queued.capacity == 0 || queued.records.count < queued.capacity) && ring.fits(?queued.records, len);
+}
+
+# whether a queue holds half of what it can
+fun queue_half_full(queued: *Queued) bool {
+    if (queued.capacity != 0 && queued.records.count >= queued.capacity - queued.capacity / 2) { ret true; }
+    ret queued.records.used >= queued.records.cap - queued.records.cap / 2;
+}
+
+# wake the worker if it sleeps, under the lock
+fun worker_wake(queued: *Queued) {
+    if (queued.state == WORKER_BUSY) { ret; }
+    queued.state = WORKER_BUSY;
+    condition.signal(?queued.readable);
+}
+
+# sleep until a record fits or the queue closes, under the lock
+#
+# senders take turns, or short records would go on filling the room a long one
+# waits for
+fun wait_for_room(queued: *Queued, len: usize) {
+    val ticket: usize = queued.tickets;
+    queued.tickets = queued.tickets + 1;
+    for (queued.open && (queued.turn != ticket || !queue_has_room(queued, len))) {
+        # a full queue has gathered all it can
+        if (queued.turn == ticket) { worker_wake(queued); }
+        condition.wait(?queued.writable, ?queued.lock);
+    }
+    queued.turn = queued.turn + 1;
+    if (queued.turn != queued.tickets) { condition.broadcast(?queued.writable); }
+}
+
+# queue one record as the overload policy says, under the lock
+fun queue_record(queued: *Queued, data: *u8, len: usize) WriteReport {
+    if (len > queued.max_record)           { ret rejected(len, SinkError.too_large{len}); }
+    if (queued.overload == OVERLOAD_BLOCK) { wait_for_room(queued, len); }
+    if (!queued.open)                      { ret rejected(len, SinkError.queue_closed{}); }
+    if (!queue_has_room(queued, len)) {
+        worker_wake(queued);
+        if (queued.overload == OVERLOAD_DROP_NEW) { ret dropped(len); }
         ret rejected(len, SinkError.queue_full{});
     }
-    if (sel status.closed) { ret rejected(len, SinkError.queue_closed{}); }
-    ret rejected(len, SinkError.invalid{});
+
+    ring.put(?queued.records, data, len);
+    if (queued.state == WORKER_IDLE || queue_half_full(queued)) { worker_wake(queued); }
+    ret enqueued(len);
 }
 
 fun queued_publish(ctx: ptr, data: *u8, len: usize) WriteReport {
     val queued: *Queued = ctx::*Queued;
-    if (!queued.initialized || atomic.load(?queued.join_state) != QUEUE_JOIN_OPEN) { ret rejected(len, SinkError.queue_closed{}); }
-    var entry: QueuedRecord;
-    entry.len = len;
-    var i: usize = 0;
-    for (i < len) {
-        entry.data[i] = data[i];
-        i             = i + 1;
-    }
-
-    var status: channel.Status[QueuedRecord] = channel.Status[QueuedRecord].full{};
-    if (queued.overload == OVERLOAD_BLOCK) {
-        status = channel.send[QueuedRecord](?queued.queue, entry);
-    }
-    or {
-        status = channel.try_send[QueuedRecord](?queued.queue, entry);
-    }
-    val result: WriteReport = queued_result(status, len, queued.overload);
-    if (sel result.status.enqueued) { atomic.fetch_add(?queued.enqueued, 1); }
-    or (sel result.status.dropped)  { atomic.fetch_add(?queued.dropped, 1); }
-    or                              { atomic.fetch_add(?queued.rejected, 1); }
+    mutex.lock(?queued.lock);
+    val result: WriteReport = queue_record(queued, data, len);
+    if (sel result.status.enqueued) { queued.stats.enqueued = queued.stats.enqueued + 1; }
+    or (sel result.status.dropped)  { queued.stats.dropped = queued.stats.dropped + 1; }
+    or                              { queued.stats.rejected = queued.stats.rejected + 1; }
+    mutex.unlock(?queued.lock);
     ret result;
 }
 
-fun queued_worker(arg: *u8) {
-    val queued:  *Queued = arg::*Queued;
-    var running: bool    = true;
-    for (running) {
-        val status: channel.Status[QueuedRecord] = channel.receive[QueuedRecord](?queued.queue);
-        if (sel status.received) {
-            val entry:  QueuedRecord = status.received;
-            val result: WriteReport  = publish(queued.downstream, (?entry.data)::*u8, entry.len);
-            if (sel result.status.persisted) { atomic.fetch_add(?queued.persisted, 1); }
-            or (sel result.status.partial)   { atomic.fetch_add(?queued.partial, 1); }
-            or                               { atomic.fetch_add(?queued.failed, 1); }
-            mutex.lock(?queued.lock);
-            queued.last = result;
-            mutex.unlock(?queued.lock);
+# the most records one publication holds
+val BATCH_RECORDS: usize = 64;
+
+# the records a worker has taken from its queue, end to end
+# ---
+# data:  their bytes, room for the longest record and for most
+# ends:  where each one ends in data
+# count: how many there are
+# most:  the bytes they may take together. the first may take more
+# more:  another was waiting that had no room
+rec Batch {
+    data:  *u8;
+    ends:  [BATCH_RECORDS]usize;
+    count: usize;
+    most:  usize;
+    more:  bool;
+}
+
+# where a batch's record begins, which for the one past the last is where it ends
+fun batch_start(batch: *Batch, index: usize) usize {
+    if (index == 0) { ret 0; }
+    ret batch.ends[index - 1];
+}
+
+# whether a batch can take one more record of some length
+fun batch_has_room(batch: *Batch, len: usize) bool {
+    if (batch.count == 0)             { ret true; }
+    if (batch.count == BATCH_RECORDS) { ret false; }
+    val at: usize = batch_start(batch, batch.count);
+    ret at <= batch.most && len <= batch.most - at;
+}
+
+# take what is waiting as far as a batch goes, sleeping until something is
+# ---
+# queued: the queue
+# batch:  emptied, and filled with the records
+# ret:    false once the queue is closed and has no more for the worker
+fun receive_batch(queued: *Queued, batch: *Batch) bool {
+    batch.count = 0;
+    mutex.lock(?queued.lock);
+    for (queued.open && queued.records.count == 0) {
+        queued.state = WORKER_IDLE;
+        condition.wait(?queued.readable, ?queued.lock);
+    }
+    queued.state = WORKER_BUSY;
+
+    if (!queued.aborted) {
+        for (queued.records.count != 0 && batch_has_room(batch, ring.front(?queued.records))) {
+            val at:  usize = batch_start(batch, batch.count);
+            val len: usize = ring.front(?queued.records);
+            ring.take(?queued.records, ?batch.data[at]);
+            batch.ends[batch.count] = at + len;
+            batch.count             = batch.count + 1;
         }
-        or {
-            running = false;
+        batch.more = queued.records.count != 0;
+        if (queued.turn != queued.tickets) { condition.broadcast(?queued.writable); }
+    }
+    mutex.unlock(?queued.lock);
+    ret batch.count != 0;
+}
+
+# publish a batch from one of its records on, and count what became of each
+#
+# a publication that stops short settles the records before the cut and the one it
+# fell in. the ones after it were never tried
+# ---
+# queued: the sink the batch was taken from
+# batch:  the records
+# first:  the first that is not settled
+# ret:    the first that still is not
+fun publish_batch(queued: *Queued, batch: *Batch, first: usize) usize {
+    val at:     usize       = batch_start(batch, first);
+    val len:    usize       = batch_start(batch, batch.count) - at;
+    val result: WriteReport = publish_within(queued.downstream, ?batch.data[at], len, len);
+    mutex.lock(?queued.lock);
+    fin { mutex.unlock(?queued.lock); }
+    queued.stats.last = result;
+    if (sel result.status.persisted) {
+        queued.stats.persisted = queued.stats.persisted + batch.count - first;
+        ret batch.count;
+    }
+
+    val reached: usize = at + result.persisted;
+    var cut:     usize = first;
+    for (cut + 1 < batch.count && batch.ends[cut] <= reached) { cut = cut + 1; }
+    queued.stats.persisted = queued.stats.persisted + cut - first;
+    if (reached > batch_start(batch, cut)) { queued.stats.partial = queued.stats.partial + 1; }
+    or                                     { queued.stats.failed = queued.stats.failed + 1; }
+    ret cut + 1;
+}
+
+# how long a worker lets records gather when they come faster than it is woken
+val GATHER: duration.Duration = 500 * duration.MICROSECOND;
+
+# sleep while the queue fills to half, for no longer than records may gather
+fun gather_records(queued: *Queued) {
+    val res_now: time.InstantClock = time.instant();
+    if (sel res_now.err) { ret; }
+    val until: time.Instant = time.instant_add(res_now.ok, GATHER);
+
+    mutex.lock(?queued.lock);
+    if (queued.open && !queue_half_full(queued)) { queued.state = WORKER_GATHERING; }
+    for (queued.state == WORKER_GATHERING) {
+        val waited: condition.WaitStatus = condition.wait_until(?queued.readable, ?queued.lock, until);
+        if (!sel waited.notified) { queued.state = WORKER_BUSY; }
+    }
+    mutex.unlock(?queued.lock);
+}
+
+# publish a queue's records until it is closed and has no more
+# ---
+# queued: the queue
+# data:   where the records of one publication go, room for the longest record
+#         and for a batch
+fun serve_queue(queued: *Queued, data: *u8) {
+    var batch:   Batch = Batch{data: data, most: queued.batch};
+    var drained: usize = 0;
+    for (receive_batch(queued, ?batch)) {
+        var settled: usize = 0;
+        for (settled < batch.count) { settled = publish_batch(queued, ?batch, settled); }
+
+        # a wake costs more than a record, so once one wake has found several the
+        # next waits for as many. a record that comes alone is written at once
+        drained = drained + batch.count;
+        if (!batch.more) {
+            if (drained > 1) { gather_records(queued); }
+            drained = 0;
         }
     }
 }
 
-# initialize the queued sink in place: queued is address-bound and stays
-# uninitialized after any refusal, with the channel released
+fun queued_worker(arg: *u8) {
+    val queued: *Queued = arg::*Queued;
+    if (queued.line != nil) {
+        serve_queue(queued, queued.line);
+        ret;
+    }
+
+    # slots leave no storage over, and no record of theirs is longer than this
+    var data: [record.MAX_RECORD_BYTES]u8;
+    serve_queue(queued, ?data[0]);
+}
+
+# whether a queue may publish records of some length to a sink
+fun downstream_takes(downstream: *Sink, max_record: usize) bool {
+    ret contract_valid(downstream.contract) && downstream.contract.delivery == DELIVERY_DIRECT && max_record <= downstream.contract.max_record;
+}
+
+# start an open, empty queue
+# ---
+# queued:     the state to initialize, left uninitialized after a refusal
+# records:    an empty ring for the records
+# line:       where the worker puts the records it publishes, nil for its stack
+# downstream: the sink the worker publishes to
+# batch:      bytes several records may take together in one publication
+# contract:   the queue's own contract
+# config:     how the worker thread is made
+# ret:        the sink over queued, or why it is refused
+fun queue_start(queued: *Queued, records: ring.Ring, line: *u8, downstream: *Sink, batch: usize, contract: Contract, config: *thread.Config) Created {
+    @queued            = Queued{};
+    queued.records     = records;
+    queued.capacity    = contract.queue_capacity;
+    queued.line        = line;
+    queued.downstream  = downstream;
+    queued.max_record  = contract.max_record;
+    queued.batch       = batch;
+    queued.overload    = contract.overload;
+    queued.stats.last  = suppressed();
+    queued.lock        = mutex.make();
+    queued.readable    = condition.make();
+    queued.writable    = condition.make();
+    queued.joined      = condition.make();
+    queued.open        = true;
+    queued.join_state  = QUEUE_JOIN_OPEN;
+    queued.join_error  = thread.ThreadError.invalid{};
+    queued.initialized = true;
+    val err_spawned: thread.Operation = thread.spawn_with_config(queued_worker, queued::*u8, config, ?queued.worker);
+    if (sel err_spawned.err) {
+        queued.open        = false;
+        queued.initialized = false;
+        ret Created.err{SinkError.thread{err_spawned.err}};
+    }
+    ret make(queued::ptr, queued_publish, contract);
+}
+
+# initialize a queued sink in place, over bytes: it holds as many records as fit
 #
-# the downstream sink and every borrowed adapter context outlive queued join
+# queued is address-bound and stays uninitialized after any refusal. the downstream
+# sink and every borrowed adapter context outlive queued join
 # downstream publication failure is recorded and does not stop queue service
+#
+# storage is where the records wait, each taking QUEUED_OVERHEAD beside its own
+# bytes, and where the worker puts the ones it is publishing. the latter takes
+# max_record, or the downstream's batch where that is more, and the rest must hold
+# one record of max_record. the queue takes no other memory for them
+#
+# the worker publishes every record that is waiting at once, as far as the
+# downstream's contract allows a batch. while records come faster than that it lets
+# them gather for about half a millisecond, as finely as the host's timers allow,
+# or until the queue is half full
+# ---
+# queued:      the queue to initialize, which must stay at a stable address through join
+# storage:     caller-owned bytes, which must outlive join
+# storage_len: how many there are
+# downstream:  the direct sink the worker publishes to
+# max_record:  the longest record accepted, at most the downstream's max_record
+# oversize:    what to do with a record past max_record
+# overload:    what to do with a record there is no room for. senders that wait for
+#              room are let in as they came
+# config:      how the worker thread is made, nil for the default
+# ret:         the queued sink, or why it is refused. contract also when storage is
+#              too small
+pub fun queued_bytes(queued: *Queued, storage: *u8, storage_len: usize, downstream: *Sink, max_record: usize, oversize: record.OversizePolicy, overload: OverloadPolicy, config: *thread.Config) Created {
+    if (queued == nil || storage == nil || downstream == nil || downstream.fn_publish::usize == 0) {
+        ret Created.err{SinkError.invalid{}};
+    }
+    if (!downstream_takes(downstream, max_record)) { ret Created.err{SinkError.contract{}}; }
+
+    # the worker's line comes first, and the records wait in what is left
+    val batch:    usize = downstream.contract.batch;
+    var line_len: usize = max_record;
+    if (batch > line_len)        { line_len = batch; }
+    if (line_len >= storage_len) { ret Created.err{SinkError.contract{}}; }
+    var records: ring.Ring = ring.make(?storage[line_len], storage_len - line_len);
+    if (!ring.fits(?records, max_record)) { ret Created.err{SinkError.contract{}}; }
+
+    val contract: Contract = Contract{
+        delivery:            DELIVERY_BOUNDED_QUEUED,
+        max_record:          max_record,
+        oversize:            oversize,
+        adapter:             downstream.contract.adapter,
+        target_atomic_limit: downstream.contract.target_atomic_limit,
+        overload:            overload,
+        queue_bytes:         records.cap,
+    };
+    if (!contract_valid(contract)) { ret Created.err{SinkError.contract{}}; }
+
+    var made: thread.Config;
+    thread.config_default(?made);
+    if (config != nil) { made = @config; }
+    ret queue_start(queued, records, storage, downstream, batch, contract, ?made);
+}
+
+# initialize a queued sink in place, over slots: it holds a number of records, and
+# takes a slot of MAX_RECORD_BYTES for each however short they are
+#
+# as queued_bytes in all else
+# ---
+# queued:     the sink state to initialize
+# storage:    capacity record slots
+# capacity:   records the queue holds
+# downstream: the sink the worker publishes to
+# max_record: bytes a record may take, at most MAX_RECORD_BYTES
+# oversize:   what happens to a longer one
+# overload:   what a full queue does
+# config:     how the worker thread is made
+# ret:        the sink over queued, or why it is refused
+#[deprecated("use queued_bytes, which stores each record at its own length")]
 pub fun queued_with_config(queued: *Queued, storage: *QueuedRecord, capacity: usize, downstream: *Sink, max_record: usize, oversize: record.OversizePolicy, overload: OverloadPolicy, config: *thread.Config) Created {
     if (queued == nil || storage == nil || capacity == 0 || downstream == nil || downstream.fn_publish::usize == 0 || config == nil) {
         ret Created.err{SinkError.invalid{}};
     }
-    if (!contract_valid(downstream.contract) || downstream.contract.delivery != DELIVERY_DIRECT || max_record > downstream.contract.max_record) {
-        ret Created.err{SinkError.contract{}};
-    }
+    if (!downstream_takes(downstream, max_record) || max_record > record.MAX_RECORD_BYTES) { ret Created.err{SinkError.contract{}}; }
     val res_queued_contract: res[Contract, SinkError] = queued_contract(max_record, oversize, capacity, overload, downstream.contract.adapter, downstream.contract.target_atomic_limit);
     if (sel res_queued_contract.err) { ret Created.err{res_queued_contract.err}; }
-    val err_made: channel.Operation = channel.make[QueuedRecord](?queued.queue, storage, capacity);
-    if (sel err_made.err) { ret Created.err{SinkError.queue{err_made.err}}; }
-    queued.downstream  = downstream;
-    queued.overload    = overload;
-    queued.enqueued    = 0;
-    queued.persisted   = 0;
-    queued.partial     = 0;
-    queued.failed      = 0;
-    queued.rejected    = 0;
-    queued.dropped     = 0;
-    queued.aborted     = 0;
-    queued.last        = suppressed();
-    queued.lock        = mutex.make();
-    queued.state_lock  = mutex.make();
-    queued.joined      = condition.make();
-    queued.initialized = true;
-    queued.join_state  = QUEUE_JOIN_OPEN;
-    queued.join_error  = thread.ThreadError.invalid{};
-    val err_spawned: thread.Operation = thread.spawn_with_config(queued_worker, queued::*u8, config, ?queued.worker);
-    if (sel err_spawned.err) {
-        channel.close[QueuedRecord](?queued.queue);
-        channel.dnit[QueuedRecord](?queued.queue);
-        queued.initialized = false;
-        ret Created.err{SinkError.thread{err_spawned.err}};
-    }
-    ret make(queued::ptr, queued_publish, res_queued_contract.ok);
+
+    # a slot is as large as the longest record and its overhead, so the slots hold
+    # as many records of any length as there are of them
+    val records: ring.Ring = ring.make(storage::*u8, capacity * $size_of(QueuedRecord));
+    var batch:   usize     = downstream.contract.batch;
+    if (batch > record.MAX_RECORD_BYTES) { batch = record.MAX_RECORD_BYTES; }
+    ret queue_start(queued, records, nil, downstream, batch, res_queued_contract.ok, config);
 }
 
-# initialize a queued sink in place with the default worker thread configuration
+# queued_with_config with the default worker thread configuration
 # ---
 # queued:     the queue to initialize, which must stay at a stable address through join
 # storage:    caller-owned storage for capacity records, which must outlive join
@@ -627,65 +1038,129 @@ pub fun queued_with_config(queued: *Queued, storage: *QueuedRecord, capacity: us
 # oversize:   what to do with a record past max_record
 # overload:   what to do when the queue is full
 # ret:        the queued sink, or why it could not be made (see queued_with_config)
+#[deprecated("use queued_bytes, which stores each record at its own length")]
 pub fun queued(queued: *Queued, storage: *QueuedRecord, capacity: usize, downstream: *Sink, max_record: usize, oversize: record.OversizePolicy, overload: OverloadPolicy) Created {
     var config: thread.Config;
     thread.config_default(?config);
     ret queued_with_config(queued, storage, capacity, downstream, max_record, oversize, overload, ?config);
 }
 
-# stop accepting records; the worker drains what was enqueued. idempotent
+# refuse new records and wake everyone who sleeps, under the lock
+fun queue_close(queued: *Queued) {
+    queued.open = false;
+    worker_wake(queued);
+    condition.broadcast(?queued.writable);
+}
+
+# close, and keep the records that wait from the worker, under the lock
+fun queue_abort(queued: *Queued) {
+    if (!queued.aborted) { queued.stats.aborted = queued.records.count; }
+    queued.aborted = true;
+    queue_close(queued);
+}
+
+# stop accepting records. the worker drains what was enqueued. idempotent
+# ---
+# queued: the queued sink
+# ret:    how the close went
 pub fun queued_close_drain(queued: *Queued) Operation {
     if (queued == nil || !queued.initialized) { ret Operation.err{SinkError.invalid{}}; }
-    val res_closed: channel.Transition = channel.close[QueuedRecord](?queued.queue);
-    if (sel res_closed.err) { ret Operation.err{SinkError.queue{res_closed.err}}; }
+    mutex.lock(?queued.lock);
+    queue_close(queued);
+    mutex.unlock(?queued.lock);
     ret Operation.ok{};
 }
 
-# abort transfers every unpublished record to caller storage in fifo order
+# stop accepting and publishing records. the ones still waiting are the caller's to
+# read with queued_take, until queued_dnit
+#
+# records the worker has already taken, up to a batch of them, are published
 # ---
-# ret: the records transferred, or invalid when the storage cannot hold them
-#      (the queue keeps them)
-pub fun queued_close_abort(queued: *Queued, rejected_storage: *QueuedRecord, rejected_capacity: usize) Aborted {
+# queued: the queued sink
+# ret:    how many records wait to be read
+pub fun queued_abort(queued: *Queued) Aborted {
     if (queued == nil || !queued.initialized) { ret Aborted.err{SinkError.invalid{}}; }
-    var rejected_len: usize                        = 0;
-    val status:       channel.Status[QueuedRecord] = channel.close_abort[QueuedRecord](?queued.queue, rejected_storage, rejected_capacity, ?rejected_len);
-    if (!sel status.aborted) { ret Aborted.err{SinkError.invalid{}}; }
-    atomic.fetch_add(?queued.aborted, rejected_len::i64);
-    ret Aborted.ok{rejected_len};
+    mutex.lock(?queued.lock);
+    queue_abort(queued);
+    val left: usize = queued.records.count;
+    mutex.unlock(?queued.lock);
+    ret Aborted.ok{left};
 }
 
-# wait for the worker after close; concurrent joins share one native join and
+# read the oldest record an abort left, and remove it
+# ---
+# queued: the queued sink, aborted
+# data:   receives the record
+# cap:    capacity of data. the queue's max_record is enough for any
+# ret:    the record's length, or none once all are read. invalid for a queue that
+#         is not aborted, and too_large with the record's length when it is longer
+#         than cap, which leaves it to be read
+pub fun queued_take(queued: *Queued, data: *u8, cap: usize) Taken {
+    if (queued == nil || !queued.initialized || (data == nil && cap != 0)) { ret Taken.err{SinkError.invalid{}}; }
+    mutex.lock(?queued.lock);
+    fin { mutex.unlock(?queued.lock); }
+    if (!queued.aborted)           { ret Taken.err{SinkError.invalid{}}; }
+    if (queued.records.count == 0) { ret Taken.ok{opt[usize].none{}}; }
+    val len: usize = ring.front(?queued.records);
+    if (len > cap) { ret Taken.err{SinkError.too_large{len}}; }
+    ring.take(?queued.records, data);
+    ret Taken.ok{opt[usize].some{len}};
+}
+
+# abort transfers every record still queued to caller storage in fifo order
+#
+# records the worker has already taken, up to a batch of them, are published
+# ---
+# queued:            the queued sink
+# rejected_storage:  receives the records
+# rejected_capacity: how many records it holds
+# ret:               the records transferred, or invalid when the storage
+#                    cannot hold them (the queue keeps them)
+#[deprecated("use queued_abort, and queued_take for each record")]
+pub fun queued_close_abort(queued: *Queued, rejected_storage: *QueuedRecord, rejected_capacity: usize) Aborted {
+    if (queued == nil || !queued.initialized) { ret Aborted.err{SinkError.invalid{}}; }
+    mutex.lock(?queued.lock);
+    fin { mutex.unlock(?queued.lock); }
+    val left: usize = queued.records.count;
+    if (left > rejected_capacity || (left != 0 && rejected_storage == nil)) { ret Aborted.err{SinkError.invalid{}}; }
+
+    queue_abort(queued);
+    var i: usize = 0;
+    for (i < left) {
+        rejected_storage[i].len = ring.front(?queued.records);
+        ring.take(?queued.records, ?rejected_storage[i].data[0]);
+        i = i + 1;
+    }
+    ret Aborted.ok{left};
+}
+
+# wait for the worker after close. concurrent joins share one native join and
 # a failed join is replayed to every later caller
 # downstream callbacks must not join their own queue
+# ---
+# queued: the queued sink
+# ret:    how the join went
 pub fun queued_join(queued: *Queued) Operation {
-    if (queued == nil || !queued.initialized)            { ret Operation.err{SinkError.invalid{}}; }
-    if (!channel.is_closed[QueuedRecord](?queued.queue)) { ret Operation.err{SinkError.open{}}; }
-    mutex.lock(?queued.state_lock);
-    for (atomic.load(?queued.join_state) == QUEUE_JOINING) {
-        condition.wait(?queued.joined, ?queued.state_lock);
-    }
-    if (atomic.load(?queued.join_state) == QUEUE_JOINED) {
-        mutex.unlock(?queued.state_lock);
-        ret Operation.ok{};
-    }
-    if (atomic.load(?queued.join_state) == QUEUE_JOIN_FAILED) {
-        val replayed: thread.ThreadError = queued.join_error;
-        mutex.unlock(?queued.state_lock);
-        ret Operation.err{SinkError.thread{replayed}};
-    }
-    atomic.store(?queued.join_state, QUEUE_JOINING);
-    mutex.unlock(?queued.state_lock);
+    if (queued == nil || !queued.initialized) { ret Operation.err{SinkError.invalid{}}; }
+    mutex.lock(?queued.lock);
+    fin { mutex.unlock(?queued.lock); }
+    if (queued.open) { ret Operation.err{SinkError.open{}}; }
+    for (queued.join_state == QUEUE_JOINING) { condition.wait(?queued.joined, ?queued.lock); }
 
-    val err_joined: thread.Operation = thread.join(?queued.worker);
-    mutex.lock(?queued.state_lock);
-    if (sel err_joined.err) {
-        queued.join_error = err_joined.err;
-        atomic.store(?queued.join_state, QUEUE_JOIN_FAILED);
+    # the worker needs the lock to finish
+    if (queued.join_state == QUEUE_JOIN_OPEN) {
+        queued.join_state = QUEUE_JOINING;
+        mutex.unlock(?queued.lock);
+        val err_joined: thread.Operation = thread.join(?queued.worker);
+        mutex.lock(?queued.lock);
+        queued.join_state = QUEUE_JOINED;
+        if (sel err_joined.err) {
+            queued.join_state = QUEUE_JOIN_FAILED;
+            queued.join_error = err_joined.err;
+        }
+        condition.broadcast(?queued.joined);
     }
-    or { atomic.store(?queued.join_state, QUEUE_JOINED); }
-    condition.broadcast(?queued.joined);
-    mutex.unlock(?queued.state_lock);
-    if (sel err_joined.err) { ret Operation.err{SinkError.thread{err_joined.err}}; }
+    if (queued.join_state == QUEUE_JOIN_FAILED) { ret Operation.err{SinkError.thread{queued.join_error}}; }
     ret Operation.ok{};
 }
 
@@ -699,51 +1174,43 @@ pub fun queued_stats(queued: *Queued) QueueStats {
         ret QueueStats{enqueued: 0, persisted: 0, partial: 0, failed: 0, rejected: 0, dropped: 0, aborted: 0, last: failed(0, 0, SinkError.invalid{})};
     }
     mutex.lock(?queued.lock);
-    val last: WriteReport = queued.last;
+    val stats: QueueStats = queued.stats;
     mutex.unlock(?queued.lock);
-    ret QueueStats{
-        enqueued:  atomic.load(?queued.enqueued)::usize,
-        persisted: atomic.load(?queued.persisted)::usize,
-        partial:   atomic.load(?queued.partial)::usize,
-        failed:    atomic.load(?queued.failed)::usize,
-        rejected:  atomic.load(?queued.rejected)::usize,
-        dropped:   atomic.load(?queued.dropped)::usize,
-        aborted:   atomic.load(?queued.aborted)::usize,
-        last:      last,
-    };
+    ret stats;
 }
 
 # the native code of the worker's join failure, 0 when the join succeeded or
 # has not run, ERROR_INVALID for a sink that was never made
+# ---
+# queued: the queued sink
+# ret:    the native code, 0 or ERROR_INVALID
 pub fun queued_thread_error(queued: *Queued) i64 {
     if (queued == nil || !queued.initialized) { ret thread.ERROR_INVALID; }
-    mutex.lock(?queued.state_lock);
+    mutex.lock(?queued.lock);
     var code: i64 = 0;
-    if (atomic.load(?queued.join_state) == QUEUE_JOIN_FAILED) { code = thread.code(queued.join_error); }
-    mutex.unlock(?queued.state_lock);
+    if (queued.join_state == QUEUE_JOIN_FAILED) { code = thread.code(queued.join_error); }
+    mutex.unlock(?queued.lock);
     ret code;
 }
 
-# release the queue after a completed join; refused while joiners wait
+# release the queue after a completed join. refused while callers wait in it
+#
+# records an abort left and nothing has read are given up
+# ---
+# queued: the queued sink
+# ret:    how the release went
 pub fun queued_dnit(queued: *Queued) Operation {
     if (queued == nil || !queued.initialized) { ret Operation.err{SinkError.invalid{}}; }
-    mutex.lock(?queued.state_lock);
-    if (atomic.load(?queued.join_state) != QUEUE_JOINED) {
-        mutex.unlock(?queued.state_lock);
-        ret Operation.err{SinkError.unjoined{}};
-    }
-    if (condition.waiter_count(?queued.joined) != 0) {
-        mutex.unlock(?queued.state_lock);
+    mutex.lock(?queued.lock);
+    fin { mutex.unlock(?queued.lock); }
+    if (queued.join_state != QUEUE_JOINED) { ret Operation.err{SinkError.unjoined{}}; }
+    if (condition.waiter_count(?queued.joined) != 0 || queued.turn != queued.tickets) {
         ret Operation.err{SinkError.busy{}};
     }
-    val err_released: channel.Operation = channel.dnit[QueuedRecord](?queued.queue);
-    if (sel err_released.err) {
-        mutex.unlock(?queued.state_lock);
-        ret Operation.err{SinkError.queue{err_released.err}};
-    }
+    queued.records     = ring.make(nil, 0);
+    queued.line        = nil;
     queued.downstream  = nil;
     queued.initialized = false;
-    mutex.unlock(?queued.state_lock);
     ret Operation.ok{};
 }
 
@@ -791,17 +1258,6 @@ fun capture_write(ctx: ptr, data: *u8, len: usize) WriteReport {
     ret persisted(len);
 }
 
-#[testing]
-fun bytes_equal(data: *u8, len: usize, expected: str) bool {
-    if (str_len(expected) != len) { ret false; }
-    var i: usize = 0;
-    for (i < len) {
-        if (data[i] != expected[i]) { ret false; }
-        i = i + 1;
-    }
-    ret true;
-}
-
 # the native code carried by a report's write cause, 0 when it has none
 #[testing]
 fun write_code(r: WriteReport) i64 {
@@ -841,6 +1297,17 @@ fun is_malformed(r: WriteReport, len: usize) bool {
 #[testing]
 fun ok_op(o: Operation) bool {
     ret sel o.ok;
+}
+
+# a failure that carries its cause is described by it
+test log_sink__message_describes_the_cause {
+    val refused: io_error.Error = os.error(-5, io_error.OP_WRITE);
+    if (!str_equals(message(SinkError.clock{record.ClockError.read{refused}}), os.message(refused)))      { ret 1; }
+    if (!str_equals(message(SinkError.write{writer.native_failure(3, refused)}), os.message(refused)))    { ret 2; }
+    if (!str_equals(message(SinkError.thread{thread.ThreadError.native{refused}}), os.message(refused)))  { ret 3; }
+    if (str_equals(message(SinkError.queue_full{}), message(SinkError.queue{channel.StateError.busy{}}))) { ret 4; }
+    if (str_equals(message(SinkError.clock{record.ClockError.invalid{}}), message(SinkError.invalid{})))  { ret 5; }
+    ret 0;
 }
 
 test log_sink__invalid_arguments_and_contracts {
@@ -958,7 +1425,7 @@ fun malformed_write(ctx: ptr, data: *u8, len: usize) WriteReport {
 }
 
 test log_sink__direct_report_matrix {
-    val res_direct_contract: res[Contract, SinkError] = direct_contract(128, record.OVERSIZE_REJECT, ADAPTER_CUSTOM, 0);
+    val res_direct_contract: res[Contract, SinkError] = direct_contract(128, record.OVERSIZE_REJECT, ADAPTER_CUSTOM, 0, 0);
     if (sel res_direct_contract.err) { ret 1; }
     var capture:          MalformedCapture;
     val res_capture_made: Created = make(?capture, malformed_write, res_direct_contract.ok);
@@ -1036,7 +1503,7 @@ test log_sink__queued_drains_and_reports_downstream_failure {
     val result: QueueStats = queued_stats(?queue);
     if (result.enqueued != 2 || result.failed != 1 || result.persisted != 1) { ret 6; }
     if (!sel result.last.status.persisted)                                   { ret 7; }
-    if (!bytes_equal((?capture.data)::*u8, capture.len, "persisted"))        { ret 8; }
+    if (!view_eq_str(view((?capture.data)::*u8, capture.len), "persisted"))  { ret 8; }
     if (queued_thread_error(?queue) != 0)                                    { ret 9; }
     if (!ok_op(queued_dnit(?queue)))                                         { ret 10; }
     if (queue.initialized)                                                   { ret 11; }
@@ -1129,8 +1596,8 @@ test log_sink__queued_refusals {
 
 #[testing]
 rec BlockingCapture {
-    entered: *i64;
-    release: *i64;
+    entered: *u32;
+    release: *u32;
     calls:   i64;
 }
 
@@ -1138,9 +1605,9 @@ rec BlockingCapture {
 fun blocking_write(ctx: ptr, data: *u8, len: usize) WriteReport {
     val capture: *BlockingCapture = ctx::*BlockingCapture;
     atomic.fetch_add(?capture.calls, 1);
-    atomic.store(capture.entered, 1);
+    atomic.store_u32(capture.entered, 1);
     os.thread_wake(capture.entered);
-    for (atomic.load(capture.release) == 0) { os.thread_wait(capture.release, 0); }
+    for (atomic.load_u32(capture.release) == 0) { os.thread_wait(capture.release, 0); }
     ret persisted(len);
 }
 
@@ -1148,8 +1615,8 @@ fun blocking_write(ctx: ptr, data: *u8, len: usize) WriteReport {
 # without being consumed: rejected as full, or dropped
 #[testing]
 fun overload_refuses_the_third(policy: OverloadPolicy) i32 {
-    var entered:    i64             = 0;
-    var release:    i64             = 0;
+    var entered:    u32             = 0;
+    var release:    u32             = 0;
     var capture:    BlockingCapture = BlockingCapture{entered: ?entered, release: ?release, calls: 0};
     var direct:     Direct;
     val res_custom: Created         = custom(?direct, ?capture, blocking_write, 128, record.OVERSIZE_REJECT, 0);
@@ -1163,7 +1630,7 @@ fun overload_refuses_the_third(policy: OverloadPolicy) i32 {
     var output: Sink        = res_queued.ok;
     val active: WriteReport = publish(?output, "active", 6);
     if (!sel active.status.enqueued) { ret 3; }
-    for (atomic.load(?entered) == 0) { os.thread_wait(?entered, 0); }
+    for (atomic.load_u32(?entered) == 0) { os.thread_wait(?entered, 0); }
     val waiting: WriteReport = publish(?output, "queued", 6);
     if (!sel waiting.status.enqueued) { ret 4; }
     val third: WriteReport = publish(?output, "caller-retains", 14);
@@ -1176,7 +1643,7 @@ fun overload_refuses_the_third(policy: OverloadPolicy) i32 {
         if (!sel third.status.dropped) { ret 8; }
     }
 
-    atomic.store(?release, 1);
+    atomic.store_u32(?release, 1);
     os.thread_wake(?release);
     if (!ok_op(queued_close_drain(?queue)) || !ok_op(queued_join(?queue))) { ret 9; }
     val result: QueueStats = queued_stats(?queue);
@@ -1195,6 +1662,120 @@ test log_sink__queued_overload_policies {
     ret 0;
 }
 
+# what a sink was given, one byte string a call, with the first call held until
+# released and one later call cut short
+#[testing]
+rec BatchCapture {
+    entered: u32;
+    release: u32;
+    calls:   usize;
+    lens:    [8]usize;
+    cut:     usize;
+    kept:    usize;
+    data:    [256]u8;
+    len:     usize;
+}
+
+#[testing]
+fun batch_write(ctx: ptr, data: *u8, len: usize) WriteReport {
+    val capture: *BatchCapture = ctx::*BatchCapture;
+    if (capture.calls == 0) {
+        atomic.store_u32(?capture.entered, 1);
+        os.thread_wake(?capture.entered);
+        for (atomic.load_u32(?capture.release) == 0) { os.thread_wait(?capture.release, 0); }
+    }
+    capture.lens[capture.calls] = len;
+    capture.calls               = capture.calls + 1;
+    var count: usize = len;
+    if (capture.calls == capture.cut) { count = capture.kept; }
+    memory.raw_copy((?capture.data[capture.len])::ptr, data::ptr, count);
+    capture.len = capture.len + count;
+    if (count == len) { ret persisted(len); }
+    if (count == 0)   { ret failed(len, 0, short_write(0)); }
+    ret partial(len, count, short_write(count));
+}
+
+# publish "first", then five records while the worker is held on it, and let the
+# worker have them
+#[testing]
+fun run_batches(capture: *BatchCapture, batch: usize, stats: *QueueStats) bool {
+    var direct:     Direct;
+    val res_custom: Created = custom(?direct, capture, batch_write, 32, record.OVERSIZE_REJECT, 0);
+    if (sel res_custom.err) { ret false; }
+    var downstream: Sink = res_custom.ok;
+    downstream.contract.batch = batch;
+
+    var storage:    [8]QueuedRecord;
+    var queue:      Queued;
+    val res_queued: Created = queued(?queue, (?storage)::*QueuedRecord, 8, ?downstream, 32, record.OVERSIZE_REJECT, OVERLOAD_REJECT_NEW);
+    if (sel res_queued.err) { ret false; }
+    var output: Sink        = res_queued.ok;
+    val held:   WriteReport = publish(?output, "first\n", 6);
+    if (!sel held.status.enqueued) { ret false; }
+    var ok: bool = true;
+    for (atomic.load_u32(?capture.entered) == 0) { os.thread_wait(?capture.entered, 0); }
+    val rows: [5]str = [5]str{"aaa\n", "bbb\n", "ccc\n", "a longer record\n", "ddd\n"};
+    var i:    usize  = 0;
+    for (i < 5) {
+        val row: WriteReport = publish(?output, rows[i], str_len(rows[i]));
+        if (!sel row.status.enqueued) { ok = false; }
+        i = i + 1;
+    }
+    atomic.store_u32(?capture.release, 1);
+    os.thread_wake(?capture.release);
+    if (!ok_op(queued_close_drain(?queue)) || !ok_op(queued_join(?queue))) { ret false; }
+    @stats = queued_stats(?queue);
+    ret ok_op(queued_dnit(?queue)) && ok;
+}
+
+test log_sink__queued_publishes_what_waits_together_within_the_contract {
+    var stats: QueueStats;
+
+    # three short records fit in twelve bytes, and one longer than that goes alone
+    var together: BatchCapture;
+    if (!run_batches(?together, 12, ?stats))                                                              { ret 1; }
+    if (together.calls != 4 || together.lens[1] != 12 || together.lens[2] != 16 || together.lens[3] != 4) { ret 2; }
+    if (stats.persisted != 6 || stats.partial != 0 || stats.failed != 0)                                  { ret 3; }
+    val whole: str = "first\naaa\nbbb\nccc\na longer record\nddd\n";
+    if (!view_eq_str(view(?together.data[0], together.len), whole)) { ret 4; }
+
+    # a sink that allows no batch is given each record alone
+    var alone: BatchCapture;
+    if (!run_batches(?alone, 0, ?stats))                      { ret 5; }
+    if (alone.calls != 6 || stats.persisted != 6)             { ret 6; }
+    if (!view_eq_str(view(?alone.data[0], alone.len), whole)) { ret 7; }
+    ret 0;
+}
+
+test log_sink__queued_settles_each_record_of_a_batch_cut_short {
+    var stats: QueueStats;
+
+    # cut inside the second record of the batch: the first is whole, and the ones
+    # after the cut are still written
+    var inside: BatchCapture;
+    inside.cut  = 2;
+    inside.kept = 6;
+    if (!run_batches(?inside, 64, ?stats))                                                            { ret 1; }
+    if (stats.persisted != 5 || stats.partial != 1 || stats.failed != 0)                              { ret 2; }
+    if (!view_eq_str(view(?inside.data[0], inside.len), "first\naaa\nbbccc\na longer record\nddd\n")) { ret 3; }
+
+    # cut between two records: the one after the cut failed, and none is partial
+    var between: BatchCapture;
+    between.cut  = 2;
+    between.kept = 4;
+    if (!run_batches(?between, 64, ?stats))                              { ret 4; }
+    if (stats.persisted != 5 || stats.partial != 0 || stats.failed != 1) { ret 5; }
+
+    # nothing written: the first failed, and the rest are written
+    var refused: BatchCapture;
+    refused.cut  = 2;
+    refused.kept = 0;
+    if (!run_batches(?refused, 64, ?stats))                                                           { ret 6; }
+    if (stats.persisted != 5 || stats.partial != 0 || stats.failed != 1)                              { ret 7; }
+    if (!view_eq_str(view(?refused.data[0], refused.len), "first\nbbb\nccc\na longer record\nddd\n")) { ret 8; }
+    ret 0;
+}
+
 #[testing]
 rec QueuedJoinContext {
     queue:     *Queued;
@@ -1208,8 +1789,8 @@ fun queued_join_worker(arg: *u8) {
 }
 
 test log_sink__concurrent_joins_share_one_native_join {
-    var entered:    i64             = 0;
-    var release:    i64             = 0;
+    var entered:    u32             = 0;
+    var release:    u32             = 0;
     var capture:    BlockingCapture = BlockingCapture{entered: ?entered, release: ?release, calls: 0};
     var direct:     Direct;
     val res_custom: Created         = custom(?direct, ?capture, blocking_write, 128, record.OVERSIZE_REJECT, 0);
@@ -1223,7 +1804,7 @@ test log_sink__concurrent_joins_share_one_native_join {
     var output: Sink        = res_queued.ok;
     val active: WriteReport = publish(?output, "active", 6);
     if (!sel active.status.enqueued) { ret 3; }
-    for (atomic.load(?entered) == 0) { os.thread_wait(?entered, 0); }
+    for (atomic.load_u32(?entered) == 0) { os.thread_wait(?entered, 0); }
     if (!ok_op(queued_close_drain(?queue))) { ret 4; }
 
     var succeeded: i64               = 0;
@@ -1240,7 +1821,7 @@ test log_sink__concurrent_joins_share_one_native_join {
     var polls: usize = 0;
     for (condition.waiter_count(?queue.joined) == 0) {
         if (polls >= 20000) {
-            atomic.store(?release, 1);
+            atomic.store_u32(?release, 1);
             os.thread_wake(?release);
             thread.join(?joins[0]);
             thread.join(?joins[1]);
@@ -1255,7 +1836,7 @@ test log_sink__concurrent_joins_share_one_native_join {
     if (!sel err_busy.err.unjoined) {
         if (!sel err_busy.err.busy) { ret 8; }
     }
-    atomic.store(?release, 1);
+    atomic.store_u32(?release, 1);
     os.thread_wake(?release);
     thread.join(?joins[0]);
     thread.join(?joins[1]);
@@ -1265,8 +1846,8 @@ test log_sink__concurrent_joins_share_one_native_join {
 }
 
 test log_sink__queued_abort_returns_records_in_order {
-    var entered:    i64             = 0;
-    var release:    i64             = 0;
+    var entered:    u32             = 0;
+    var release:    u32             = 0;
     var capture:    BlockingCapture = BlockingCapture{entered: ?entered, release: ?release, calls: 0};
     var direct:     Direct;
     val res_custom: Created         = custom(?direct, ?capture, blocking_write, 128, record.OVERSIZE_REJECT, 0);
@@ -1280,7 +1861,7 @@ test log_sink__queued_abort_returns_records_in_order {
     var output: Sink        = res_queued.ok;
     val active: WriteReport = publish(?output, "active", 6);
     if (!sel active.status.enqueued) { ret 3; }
-    for (atomic.load(?entered) == 0) { os.thread_wait(?entered, 0); }
+    for (atomic.load_u32(?entered) == 0) { os.thread_wait(?entered, 0); }
     val first:  WriteReport = publish(?output, "first", 5);
     val second: WriteReport = publish(?output, "second", 6);
     if (!sel first.status.enqueued)  { ret 4; }
@@ -1294,14 +1875,178 @@ test log_sink__queued_abort_returns_records_in_order {
     if (queued_stats(?queue).aborted != 0) { ret 8; }
 
     val res_aborted: Aborted = queued_close_abort(?queue, (?rejected_records)::*QueuedRecord, 2);
-    if (sel res_aborted.err)                                                                                                                                                   { ret 9; }
-    if (res_aborted.ok != 2)                                                                                                                                                   { ret 10; }
-    if (!bytes_equal((?rejected_records[0].data)::*u8, rejected_records[0].len, "first") || !bytes_equal((?rejected_records[1].data)::*u8, rejected_records[1].len, "second")) { ret 11; }
-    atomic.store(?release, 1);
+    if (sel res_aborted.err)                                                                                                                                                               { ret 9; }
+    if (res_aborted.ok != 2)                                                                                                                                                               { ret 10; }
+    if (!view_eq_str(view((?rejected_records[0].data)::*u8, rejected_records[0].len), "first") || !view_eq_str(view((?rejected_records[1].data)::*u8, rejected_records[1].len), "second")) { ret 11; }
+    atomic.store_u32(?release, 1);
     os.thread_wake(?release);
     if (!ok_op(queued_join(?queue))) { ret 12; }
     val result: QueueStats = queued_stats(?queue);
     if (result.aborted != 2 || result.persisted != 1 || atomic.load(?capture.calls) != 1) { ret 13; }
     if (!ok_op(queued_dnit(?queue)))                                                      { ret 14; }
+    ret 0;
+}
+
+# a queue over bytes whose worker is held on its first record, with three more that
+# fill it to its last byte and go round its end
+#[testing]
+rec Filled {
+    capture:    BatchCapture;
+    direct:     Direct;
+    downstream: Sink;
+    storage:    [64]u8;
+    queue:      Queued;
+    output:     Sink;
+}
+
+#[testing]
+fun fill_bytes(filled: *Filled, overload: OverloadPolicy) i32 {
+    val res_custom: Created = custom(?filled.direct, ?filled.capture, batch_write, 16, record.OVERSIZE_REJECT, 0);
+    if (sel res_custom.err) { ret 1; }
+    filled.downstream = res_custom.ok;
+
+    val len:        usize   = 16 + 3 * QUEUED_OVERHEAD + 13;
+    val res_queued: Created = queued_bytes(?filled.queue, ?filled.storage[0], len, ?filled.downstream, 16, record.OVERSIZE_REJECT, overload, nil);
+    if (sel res_queued.err) { ret 2; }
+    filled.output = res_queued.ok;
+    val held: WriteReport = publish(?filled.output, "first\n", 6);
+    if (!sel held.status.enqueued) { ret 3; }
+    for (atomic.load_u32(?filled.capture.entered) == 0) { os.thread_wait(?filled.capture.entered, 0); }
+
+    val rows: [3]str = [3]str{"aaaa\n", "bbbb\n", "cc\n"};
+    var i:    usize  = 0;
+    for (i < 3) {
+        val row: WriteReport = publish(?filled.output, rows[i], str_len(rows[i]));
+        if (!sel row.status.enqueued) { ret 4; }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+#[testing]
+fun release_held(capture: *BatchCapture) {
+    atomic.store_u32(?capture.release, 1);
+    os.thread_wake(?capture.release);
+}
+
+test log_sink__queued_bytes_holds_what_fits_and_no_more {
+    var filled: Filled;
+    val made:   i32 = fill_bytes(?filled, OVERLOAD_REJECT_NEW);
+    if (made != 0) { ret made; }
+    val more: WriteReport = publish(?filled.output, "", 0);
+    if (!sel more.status.rejected)            { ret 5; }
+    if (!sel more.status.rejected.queue_full) { ret 6; }
+
+    release_held(?filled.capture);
+    if (!ok_op(queued_close_drain(?filled.queue)) || !ok_op(queued_join(?filled.queue))) { ret 7; }
+    val stats: QueueStats = queued_stats(?filled.queue);
+    if (stats.enqueued != 4 || stats.persisted != 4 || stats.rejected != 1)                         { ret 8; }
+    if (!view_eq_str(view(?filled.capture.data[0], filled.capture.len), "first\naaaa\nbbbb\ncc\n")) { ret 9; }
+    if (!ok_op(queued_dnit(?filled.queue)))                                                         { ret 10; }
+
+    # room for what is being written and for one record is the least a queue takes
+    val least: usize   = 32 + QUEUED_OVERHEAD;
+    val short: Created = queued_bytes(?filled.queue, ?filled.storage[0], least - 1, ?filled.downstream, 16, record.OVERSIZE_REJECT, OVERLOAD_BLOCK, nil);
+    if (!sel short.err)          { ret 11; }
+    if (!sel short.err.contract) { ret 12; }
+    val enough: Created = queued_bytes(?filled.queue, ?filled.storage[0], least, ?filled.downstream, 16, record.OVERSIZE_REJECT, OVERLOAD_BLOCK, nil);
+    if (sel enough.err)                                                                                                        { ret 13; }
+    if (!ok_op(queued_close_drain(?filled.queue)) || !ok_op(queued_join(?filled.queue)) || !ok_op(queued_dnit(?filled.queue))) { ret 14; }
+    ret 0;
+}
+
+test log_sink__queued_abort_leaves_the_records_to_be_read {
+    var filled: Filled;
+    val made:   i32 = fill_bytes(?filled, OVERLOAD_REJECT_NEW);
+    if (made != 0) { ret made; }
+    var data:  [16]u8;
+    val early: Taken = queued_take(?filled.queue, ?data[0], 16);
+    if (!sel early.err)         { ret 5; }
+    if (!sel early.err.invalid) { ret 6; }
+
+    val res_aborted: Aborted = queued_abort(?filled.queue);
+    if (sel res_aborted.err) { ret 7; }
+    if (res_aborted.ok != 3) { ret 8; }
+    release_held(?filled.capture);
+    if (!ok_op(queued_join(?filled.queue))) { ret 9; }
+
+    # a record there is no room for is still there to be read
+    val narrow: Taken = queued_take(?filled.queue, ?data[0], 4);
+    if (!sel narrow.err)           { ret 10; }
+    if (!sel narrow.err.too_large) { ret 11; }
+    if (narrow.err.too_large != 5) { ret 12; }
+    val rows: [3]str = [3]str{"aaaa\n", "bbbb\n", "cc\n"};
+    var i:    usize  = 0;
+    for (i < 3) {
+        val taken: Taken = queued_take(?filled.queue, ?data[0], 16);
+        if (sel taken.err)                                        { ret 13; }
+        if (!sel taken.ok.some)                                   { ret 14; }
+        if (!view_eq_str(view(?data[0], taken.ok.some), rows[i])) { ret 15; }
+        i = i + 1;
+    }
+    val last: Taken = queued_take(?filled.queue, ?data[0], 16);
+    if (sel last.err)     { ret 16; }
+    if (sel last.ok.some) { ret 17; }
+
+    val stats: QueueStats = queued_stats(?filled.queue);
+    if (stats.aborted != 3 || stats.persisted != 1) { ret 18; }
+    if (!ok_op(queued_dnit(?filled.queue)))         { ret 19; }
+    ret 0;
+}
+
+#[testing]
+rec Sender {
+    output: *Sink;
+    line:   str;
+}
+
+#[testing]
+fun send_line(arg: *u8) {
+    val sender: *Sender = arg::*Sender;
+    publish(sender.output, sender.line, str_len(sender.line));
+}
+
+# wait for some senders to sleep in a queue, 20 seconds at most
+#[testing]
+fun senders_wait(queue: *Queued, count: i64) bool {
+    var polls: usize = 0;
+    for (condition.waiter_count(?queue.writable) != count) {
+        if (polls >= 20000) { ret false; }
+        os.sleep(1000000);
+        polls = polls + 1;
+    }
+    ret true;
+}
+
+# a short record that would fit still waits behind a long one that does not
+test log_sink__queued_senders_are_let_in_as_they_came {
+    var filled:     Filled;
+    val res_custom: Created = custom(?filled.direct, ?filled.capture, batch_write, 16, record.OVERSIZE_REJECT, 0);
+    if (sel res_custom.err) { ret 1; }
+    filled.downstream = res_custom.ok;
+    val len:        usize   = 32 + 2 * QUEUED_OVERHEAD;
+    val res_queued: Created = queued_bytes(?filled.queue, ?filled.storage[0], len, ?filled.downstream, 16, record.OVERSIZE_REJECT, OVERLOAD_BLOCK, nil);
+    if (sel res_queued.err) { ret 2; }
+    filled.output = res_queued.ok;
+    publish(?filled.output, "first\n", 6);
+    for (atomic.load_u32(?filled.capture.entered) == 0) { os.thread_wait(?filled.capture.entered, 0); }
+    publish(?filled.output, "queued\n", 7);
+
+    var long:     Sender           = Sender{output: ?filled.output, line: "a longer line\n"};
+    var short:    Sender           = Sender{output: ?filled.output, line: "short\n"};
+    var threads:  [2]thread.Thread;
+    val err_long: thread.Operation = thread.spawn_with(send_line, (?long)::*u8, ?threads[0]);
+    if (sel err_long.err) { ret 3; }
+    val long_waits: bool             = senders_wait(?filled.queue, 1);
+    val err_short:  thread.Operation = thread.spawn_with(send_line, (?short)::*u8, ?threads[1]);
+    if (sel err_short.err) { ret 4; }
+    val both_wait: bool = senders_wait(?filled.queue, 2);
+
+    release_held(?filled.capture);
+    thread.join(?threads[0]);
+    thread.join(?threads[1]);
+    if (!long_waits || !both_wait)                                                                                             { ret 5; }
+    if (!ok_op(queued_close_drain(?filled.queue)) || !ok_op(queued_join(?filled.queue)) || !ok_op(queued_dnit(?filled.queue))) { ret 6; }
+    if (!view_eq_str(view(?filled.capture.data[0], filled.capture.len), "first\nqueued\na longer line\nshort\n"))              { ret 7; }
     ret 0;
 }

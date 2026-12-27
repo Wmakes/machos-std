@@ -13,6 +13,7 @@ Uses types from [`std.math.ieee`](../math/ieee.md).
 | [`ParseError`](#parseerror) | `tag` | every way a number parse can fail |
 | [`Radix`](#radix) | `tag` | which literal form a float parse reads |
 | [`F16ParseWork`](#f16parsework) | `def` | parse_float work storage for each row, a u32 array a caller declares and passes as ?work[0]: PARSE_BIGNUMS bignums of the row's limbs, the length parse_float_work gives |
+| [`BF16ParseWork`](#bf16parsework) | `def` |  |
 | [`F32ParseWork`](#f32parsework) | `def` |  |
 | [`F64ParseWork`](#f64parsework) | `def` |  |
 
@@ -28,12 +29,12 @@ Uses types from [`std.math.ieee`](../math/ieee.md).
 | [`parse_u256_exact`](#parse_u256_exact) | parse an unsigned 256-bit integer from a string, requiring full consumption, as parse_u64_exact does |
 | [`parse_u512`](#parse_u512) | parse an unsigned 512-bit integer prefix from a string, as parse_u64 does |
 | [`parse_u512_exact`](#parse_u512_exact) | parse an unsigned 512-bit integer from a string, requiring full consumption, as parse_u64_exact does |
-| [`parse_i128`](#parse_i128) | parse an signed 128-bit integer prefix from a string, as parse_i64 does |
-| [`parse_i128_exact`](#parse_i128_exact) | parse an signed 128-bit integer from a string, requiring full consumption, as parse_i64_exact does |
-| [`parse_i256`](#parse_i256) | parse an signed 256-bit integer prefix from a string, as parse_i64 does |
-| [`parse_i256_exact`](#parse_i256_exact) | parse an signed 256-bit integer from a string, requiring full consumption, as parse_i64_exact does |
-| [`parse_i512`](#parse_i512) | parse an signed 512-bit integer prefix from a string, as parse_i64 does |
-| [`parse_i512_exact`](#parse_i512_exact) | parse an signed 512-bit integer from a string, requiring full consumption, as parse_i64_exact does |
+| [`parse_i128`](#parse_i128) | parse a signed 128-bit integer prefix from a string, as parse_i64 does |
+| [`parse_i128_exact`](#parse_i128_exact) | parse a signed 128-bit integer from a string, requiring full consumption, as parse_i64_exact does |
+| [`parse_i256`](#parse_i256) | parse a signed 256-bit integer prefix from a string, as parse_i64 does |
+| [`parse_i256_exact`](#parse_i256_exact) | parse a signed 256-bit integer from a string, requiring full consumption, as parse_i64_exact does |
+| [`parse_i512`](#parse_i512) | parse a signed 512-bit integer prefix from a string, as parse_i64 does |
+| [`parse_i512_exact`](#parse_i512_exact) | parse a signed 512-bit integer from a string, requiring full consumption, as parse_i64_exact does |
 | [`parse_float_work`](#parse_float_work) | the u32 words of work storage parse_float needs for format f |
 | [`parse_float`](#parse_float) | parse a float of any ieee.Format row from the first `len` bytes of `s` |
 | [`parse_f64`](#parse_f64) | parse a 64-bit floating point number prefix from a string |
@@ -45,6 +46,9 @@ Uses types from [`std.math.ieee`](../math/ieee.md).
 | [`parse_f16`](#parse_f16) | parse a 16-bit floating point number prefix from a string |
 | [`parse_f16_len`](#parse_f16_len) | parse a 16-bit floating point number prefix from the first `len` bytes of `s` |
 | [`parse_f16_exact`](#parse_f16_exact) | parse a 16-bit floating point number from a string, requiring full consumption |
+| [`parse_bf16`](#parse_bf16) | parse a bfloat16 prefix from a string |
+| [`parse_bf16_len`](#parse_bf16_len) | parse a bfloat16 prefix from the first `len` bytes of `s` |
+| [`parse_bf16_exact`](#parse_bf16_exact) | parse a bfloat16 from a string, requiring full consumption |
 | [`parse_f64_hex`](#parse_f64_hex) | parse a 64-bit C99 hex float prefix from a string |
 | [`parse_f64_hex_len`](#parse_f64_hex_len) | parse a 64-bit C99 hex float prefix from the first `len` bytes of `s` |
 | [`parse_f64_hex_exact`](#parse_f64_hex_exact) | parse a 64-bit C99 hex float from a string, requiring full consumption |
@@ -54,6 +58,9 @@ Uses types from [`std.math.ieee`](../math/ieee.md).
 | [`parse_f16_hex`](#parse_f16_hex) | parse a 16-bit C99 hex float prefix from a string |
 | [`parse_f16_hex_len`](#parse_f16_hex_len) | parse a 16-bit C99 hex float prefix from the first `len` bytes of `s` |
 | [`parse_f16_hex_exact`](#parse_f16_hex_exact) | parse a 16-bit C99 hex float from a string, requiring full consumption |
+| [`parse_bf16_hex`](#parse_bf16_hex) | parse a bfloat16 C99 hex float prefix from a string |
+| [`parse_bf16_hex_len`](#parse_bf16_hex_len) | parse a bfloat16 C99 hex float prefix from the first `len` bytes of `s` |
+| [`parse_bf16_hex_exact`](#parse_bf16_hex_exact) | parse a bfloat16 C99 hex float from a string, requiring full consumption |
 
 ---
 
@@ -105,6 +112,12 @@ parse_float work storage for each row, a u32 array a caller declares and
 passes as ?work[0]: PARSE_BIGNUMS bignums of the row's limbs, the length
 parse_float_work gives
 
+### BF16ParseWork
+
+```mach
+pub def BF16ParseWork: [PARSE_BIGNUMS * ieee.BF16_LIMBS]u32
+```
+
 ### F32ParseWork
 
 ```mach
@@ -127,15 +140,15 @@ pub fun parse_u64(s: str, base: u8) res[u64, ParseError]
 
 parse an unsigned 64-bit integer prefix from a string
 
-stops at the first character that is not a valid digit for the given base,
-returning the value parsed so far. use parse_u64_exact to require full
-input consumption.
+leading whitespace is skipped, and the parse stops at the first character that
+is not a digit of the base. underscores are skipped. use
+parse_u64_exact to require full input consumption.
 
 | Parameter | |
 | :--- | :--- |
 | `s` | string to parse |
 | `base` | numeric base (2-36), or 0 for auto-detect (0x, 0b, 0o prefixes) |
-| **returns** | the parsed value, or an error message |
+| **returns** | the parsed value, or the error |
 
 ### parse_u64_exact
 
@@ -145,14 +158,13 @@ pub fun parse_u64_exact(s: str, base: u8) res[u64, ParseError]
 
 parse an unsigned 64-bit integer from a string, requiring full consumption
 
-returns an error if there are any characters remaining after the number.
-leading whitespace is also rejected.
+leading whitespace and any character after the number are refused.
 
 | Parameter | |
 | :--- | :--- |
 | `s` | string to parse |
 | `base` | numeric base (2-36), or 0 for auto-detect (0x, 0b, 0o prefixes) |
-| **returns** | the parsed value, or an error message |
+| **returns** | the parsed value, or the error |
 
 ### parse_i64
 
@@ -163,14 +175,14 @@ pub fun parse_i64(s: str, base: u8) res[i64, ParseError]
 parse a signed 64-bit integer prefix from a string
 
 leading whitespace is skipped before the sign, and the digits after the sign
-are parsed as parse_u64 parses them, with no whitespace allowed between. use parse_i64_exact to require full input
-consumption.
+are parsed as parse_u64 parses them, with no whitespace allowed between. use
+parse_i64_exact to require full input consumption.
 
 | Parameter | |
 | :--- | :--- |
 | `s` | string to parse |
 | `base` | numeric base (2-36), or 0 for auto-detect (0x, 0b, 0o prefixes) |
-| **returns** | the parsed value, or an error message |
+| **returns** | the parsed value, or the error |
 
 ### parse_i64_exact
 
@@ -180,14 +192,13 @@ pub fun parse_i64_exact(s: str, base: u8) res[i64, ParseError]
 
 parse a signed 64-bit integer from a string, requiring full consumption
 
-returns an error if there are any characters remaining after the number.
-leading whitespace is also rejected.
+leading whitespace and any character after the number are refused.
 
 | Parameter | |
 | :--- | :--- |
 | `s` | string to parse |
 | `base` | numeric base (2-36), or 0 for auto-detect (0x, 0b, 0o prefixes) |
-| **returns** | the parsed value, or an error message |
+| **returns** | the parsed value, or the error |
 
 ### parse_u128
 
@@ -279,7 +290,7 @@ parse an unsigned 512-bit integer from a string, requiring full consumption, as 
 pub fun parse_i128(s: str, base: u8) res[i128, ParseError]
 ```
 
-parse an signed 128-bit integer prefix from a string, as parse_i64 does
+parse a signed 128-bit integer prefix from a string, as parse_i64 does
 
 | Parameter | |
 | :--- | :--- |
@@ -293,7 +304,7 @@ parse an signed 128-bit integer prefix from a string, as parse_i64 does
 pub fun parse_i128_exact(s: str, base: u8) res[i128, ParseError]
 ```
 
-parse an signed 128-bit integer from a string, requiring full consumption, as parse_i64_exact does
+parse a signed 128-bit integer from a string, requiring full consumption, as parse_i64_exact does
 
 | Parameter | |
 | :--- | :--- |
@@ -307,7 +318,7 @@ parse an signed 128-bit integer from a string, requiring full consumption, as pa
 pub fun parse_i256(s: str, base: u8) res[i256, ParseError]
 ```
 
-parse an signed 256-bit integer prefix from a string, as parse_i64 does
+parse a signed 256-bit integer prefix from a string, as parse_i64 does
 
 | Parameter | |
 | :--- | :--- |
@@ -321,7 +332,7 @@ parse an signed 256-bit integer prefix from a string, as parse_i64 does
 pub fun parse_i256_exact(s: str, base: u8) res[i256, ParseError]
 ```
 
-parse an signed 256-bit integer from a string, requiring full consumption, as parse_i64_exact does
+parse a signed 256-bit integer from a string, requiring full consumption, as parse_i64_exact does
 
 | Parameter | |
 | :--- | :--- |
@@ -335,7 +346,7 @@ parse an signed 256-bit integer from a string, requiring full consumption, as pa
 pub fun parse_i512(s: str, base: u8) res[i512, ParseError]
 ```
 
-parse an signed 512-bit integer prefix from a string, as parse_i64 does
+parse a signed 512-bit integer prefix from a string, as parse_i64 does
 
 | Parameter | |
 | :--- | :--- |
@@ -349,7 +360,7 @@ parse an signed 512-bit integer prefix from a string, as parse_i64 does
 pub fun parse_i512_exact(s: str, base: u8) res[i512, ParseError]
 ```
 
-parse an signed 512-bit integer from a string, requiring full consumption, as parse_i64_exact does
+parse a signed 512-bit integer from a string, requiring full consumption, as parse_i64_exact does
 
 | Parameter | |
 | :--- | :--- |
@@ -534,6 +545,49 @@ parse a 16-bit floating point number from a string, requiring full consumption
 | `s` | string to parse |
 | **returns** | the parsed value, or an error message |
 
+### parse_bf16
+
+```mach
+pub fun parse_bf16(s: str) res[bf16, ParseError]
+```
+
+parse a bfloat16 prefix from a string
+
+correctly rounded at bf16's own precision, never through a wider format.
+otherwise as parse_f64.
+
+| Parameter | |
+| :--- | :--- |
+| `s` | string to parse |
+| **returns** | the parsed value, or an error message |
+
+### parse_bf16_len
+
+```mach
+pub fun parse_bf16_len(s: str, len: usize) res[bf16, ParseError]
+```
+
+parse a bfloat16 prefix from the first `len` bytes of `s`
+
+| Parameter | |
+| :--- | :--- |
+| `s` | the bytes to parse |
+| `len` | the number of bytes available in s |
+| **returns** | the parsed value, or an error message |
+
+### parse_bf16_exact
+
+```mach
+pub fun parse_bf16_exact(s: str) res[bf16, ParseError]
+```
+
+parse a bfloat16 from a string, requiring full consumption
+
+| Parameter | |
+| :--- | :--- |
+| `s` | string to parse |
+| **returns** | the parsed value, or an error message |
+
 ### parse_f64_hex
 
 ```mach
@@ -660,6 +714,50 @@ pub fun parse_f16_hex_exact(s: str) res[f16, ParseError]
 ```
 
 parse a 16-bit C99 hex float from a string, requiring full consumption
+
+| Parameter | |
+| :--- | :--- |
+| `s` | string to parse |
+| **returns** | the parsed value, or an error message |
+
+### parse_bf16_hex
+
+```mach
+pub fun parse_bf16_hex(s: str) res[bf16, ParseError]
+```
+
+parse a bfloat16 C99 hex float prefix from a string
+
+`0x` then hex digits with an optional point and an optional `p` exponent, as
+parse_float describes, rounded half to even at bf16's own precision. skips
+leading whitespace and stops at the first character past the float.
+
+| Parameter | |
+| :--- | :--- |
+| `s` | string to parse |
+| **returns** | the parsed value, or an error message |
+
+### parse_bf16_hex_len
+
+```mach
+pub fun parse_bf16_hex_len(s: str, len: usize) res[bf16, ParseError]
+```
+
+parse a bfloat16 C99 hex float prefix from the first `len` bytes of `s`
+
+| Parameter | |
+| :--- | :--- |
+| `s` | the bytes to parse |
+| `len` | the number of bytes available in s |
+| **returns** | the parsed value, or an error message |
+
+### parse_bf16_hex_exact
+
+```mach
+pub fun parse_bf16_hex_exact(s: str) res[bf16, ParseError]
+```
+
+parse a bfloat16 C99 hex float from a string, requiring full consumption
 
 | Parameter | |
 | :--- | :--- |

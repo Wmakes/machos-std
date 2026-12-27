@@ -2,11 +2,11 @@
 
 # std.system.os.darwin
 
-darwin OS interface with ISA dispatch
+darwin OS interface
 
-forwards the complete surface from the selected ISA backend.
-consumers who need darwin-specific functionality import this module
-directly rather than going through std.system.os.
+forwards the complete surface from std.system.os.darwin.shared, which serves
+every architecture. consumers who need darwin-specific functionality import
+this module directly rather than going through std.system.os.
 
 Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 
@@ -36,6 +36,7 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `AT_FDCWD` | `val` | [`std.system.os.darwin.shared.AT_FDCWD`](darwin/shared.md#constants) |  |
 | `AT_SYMLINK_NOFOLLOW` | `val` | [`std.system.os.darwin.shared.AT_SYMLINK_NOFOLLOW`](darwin/shared.md#constants) |  |
 | `AT_REMOVEDIR` | `val` | [`std.system.os.darwin.shared.AT_REMOVEDIR`](darwin/shared.md#constants) |  |
+| `X_OK` | `val` | [`std.system.os.darwin.shared.X_OK`](darwin/shared.md#constants) | the access mode that asks whether a file may be executed or a directory searched |
 | `LOCK_SH` | `val` | [`std.system.os.darwin.shared.LOCK_SH`](darwin/shared.md#constants) | advisory file-lock operations |
 | `LOCK_EX` | `val` | [`std.system.os.darwin.shared.LOCK_EX`](darwin/shared.md#constants) |  |
 | `LOCK_NB` | `val` | [`std.system.os.darwin.shared.LOCK_NB`](darwin/shared.md#constants) |  |
@@ -115,6 +116,7 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `close` | `fun` | [`std.system.os.darwin.shared.close`](darwin/shared.md#close) | close a descriptor |
 | `sync_fd` | `fun` | [`std.system.os.darwin.shared.sync_fd`](darwin/shared.md#sync_fd) | flush an open file's data and metadata to its backing storage |
 | `stat` | `fun` | [`std.system.os.darwin.shared.stat`](darwin/shared.md#stat) | read an open file's metadata |
+| `stat_identity` | `fun` | [`std.system.os.darwin.shared.stat_identity`](darwin/shared.md#stat_identity) | the metadata and the identity of the object a descriptor holds |
 | `set_mode` | `fun` | [`std.system.os.darwin.shared.set_mode`](darwin/shared.md#set_mode) | set a file's permission bits through an open descriptor |
 | `set_mode_at` | `fun` | [`std.system.os.darwin.shared.set_mode_at`](darwin/shared.md#set_mode_at) | set the permission bits of a path relative to a directory, without following a final symlink |
 | `set_mode_at_native` | `fun` | [`std.system.os.darwin.shared.set_mode_at`](darwin/shared.md#set_mode_at) | every name below reaches the kernel as bytes, so each native form is the UTF-8 primitive itself |
@@ -130,14 +132,19 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `stat_birth` | `fun` | [`std.system.os.darwin.shared.stat_birth`](darwin/shared.md#stat_birth) | the birth time of a stat record |
 | `unlink` | `fun` | [`std.system.os.darwin.shared.unlink`](darwin/shared.md#unlink) | remove a name relative to a directory |
 | `unlink_native` | `fun` | [`std.system.os.darwin.shared.unlink`](darwin/shared.md#unlink) | remove a name relative to a directory |
+| `unlink_force` | `fun` | [`std.system.os.darwin.shared.unlink_force`](darwin/shared.md#unlink_force) | unlink, for a rooted entry whose attributes may protect it: no attribute protects an entry here, so it is unlink with the working directory refused |
+| `unlink_force_native` | `fun` | [`std.system.os.darwin.shared.unlink_force`](darwin/shared.md#unlink_force) | unlink, for a rooted entry whose attributes may protect it: no attribute protects an entry here, so it is unlink with the working directory refused |
 | `rename` | `fun` | [`std.system.os.darwin.shared.rename`](darwin/shared.md#rename) | rename a path, each side relative to its own directory |
 | `rename_native` | `fun` | [`std.system.os.darwin.shared.rename`](darwin/shared.md#rename) | rename a path, each side relative to its own directory |
 | `symlink` | `fun` | [`std.system.os.darwin.shared.symlink`](darwin/shared.md#symlink) | create a symbolic link at linkpath pointing to target |
 | `symlink_native` | `fun` | [`std.system.os.darwin.shared.symlink`](darwin/shared.md#symlink) | create a symbolic link at linkpath pointing to target |
+| `read_link` | `fun` | [`std.system.os.darwin.shared.read_link`](darwin/shared.md#read_link) | read the target a symbolic link holds, as it was stored and not resolved |
+| `read_link_native` | `fun` | [`std.system.os.darwin.shared.read_link`](darwin/shared.md#read_link) | read the target a symbolic link holds, as it was stored and not resolved |
 | `make_dir` | `fun` | [`std.system.os.darwin.shared.make_dir`](darwin/shared.md#make_dir) | create a directory relative to a directory |
 | `make_dir_native` | `fun` | [`std.system.os.darwin.shared.make_dir`](darwin/shared.md#make_dir) | create a directory relative to a directory |
-| `directory_init` | `fun` | [`std.system.os.darwin.shared.directory_init`](darwin/shared.md#directory_init) | fd and its aliases lend exclusive enumeration and seek access until close |
+| `directory_init` | `fun` | [`std.system.os.darwin.shared.directory_init`](darwin/shared.md#directory_init) | start enumerating a directory from its first entry, whatever the descriptor's position, so entries made since it was opened are listed too |
 | `directory_next` | `fun` | [`std.system.os.darwin.shared.directory_next`](darwin/shared.md#directory_next) | read the next entry of a directory cursor |
+| `directory_refused_native` | `fun` | [`std.system.os.darwin.shared.directory_refused_native`](darwin/shared.md#directory_refused_native) | the name the last directory_next refused, of which this system has none, since its names are bytes |
 | `directory_dnit` | `fun` | [`std.system.os.darwin.shared.directory_dnit`](darwin/shared.md#directory_dnit) | closedir consumes its stream even when the underlying close fails |
 | `access` | `fun` | [`std.system.os.darwin.shared.access`](darwin/shared.md#access) | check access to a path relative to a directory |
 | `access_native` | `fun` | [`std.system.os.darwin.shared.access`](darwin/shared.md#access) | check access to a path relative to a directory |
@@ -151,8 +158,9 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `getsid` | `fun` | [`std.system.os.darwin.shared.getsid`](darwin/shared.md#getsid) | getsid: read the session ID of a process |
 | `terminate_group` | `fun` | [`std.system.os.darwin.shared.terminate_group`](darwin/shared.md#terminate_group) | signal every process in a group without reaping any of them |
 | `kill_group` | `fun` | [`std.system.os.darwin.shared.kill_group`](darwin/shared.md#kill_group) | forcefully stop every process in a group without reaping any of them |
+| `release_group` | `fun` | [`std.system.os.darwin.shared.release_group`](darwin/shared.md#release_group) | let the processes of a group outlive the child that leads it |
 | `probe_group` | `fun` | [`std.system.os.darwin.shared.probe_group`](darwin/shared.md#probe_group) | whether any process is left in a group, without signalling it |
-| `process_watch` | `fun` | [`std.system.os.darwin.shared.process_watch`](darwin/shared.md#process_watch) | make the end of the child `pid` a readiness event on `queue`, so the queue's wait returns once the child ends: a one-shot EVFILT_PROC NOTE_EXIT filter |
+| `process_watch` | `fun` | [`std.system.os.darwin.shared.process_watch`](darwin/shared.md#process_watch) | make the end of the child `pid` a readiness event on `queue`, so the queue's wait returns once the child ends and can be reaped: a one-shot EVFILT_PROC NOTE_EXIT filter |
 | `process_unwatch` | `fun` | [`std.system.os.darwin.shared.process_unwatch`](darwin/shared.md#process_unwatch) | release a watch process_watch made, whether or not it fired |
 | `spawn` | `fun` | [`std.system.os.darwin.shared.spawn`](darwin/shared.md#spawn) | create a child process running the given program |
 | `spawn_grouped` | `fun` | [`std.system.os.darwin.shared.spawn_grouped`](darwin/shared.md#spawn_grouped) | create a child process running the given program, placed as the leader of its own new process group (see spawn_redirected_in_grouped) |
@@ -162,15 +170,29 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `spawn_redirected_in` | `fun` | [`std.system.os.darwin.shared.spawn_redirected_in`](darwin/shared.md#spawn_redirected_in) | spawn a child with redirected streams and an explicit working directory |
 | `spawn_redirected_in_grouped` | `fun` | [`std.system.os.darwin.shared.spawn_redirected_in_grouped`](darwin/shared.md#spawn_redirected_in_grouped) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new process group |
 | `spawn_redirected_in_detached` | `fun` | [`std.system.os.darwin.shared.spawn_redirected_in_detached`](darwin/shared.md#spawn_redirected_in_detached) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new session with no controlling terminal |
+| `spawn_redirected_in_foreground` | `fun` | [`std.system.os.darwin.shared.spawn_redirected_in_foreground`](darwin/shared.md#spawn_redirected_in_foreground) | spawn a child as spawn_redirected_in_grouped does, with its group given the terminal this process's group has |
+| `spawn_with` | `fun` | [`std.system.os.darwin.shared.spawn_with`](darwin/shared.md#spawn_with) | spawn a child with redirected streams, working directory, and explicit placement |
+| `terminal_reclaim` | `fun` | [`std.system.os.darwin.shared.terminal_reclaim`](darwin/shared.md#terminal_reclaim) | take the terminal back from a group spawn_redirected_in_foreground gave it to, whether or not anything is left of the group |
 | `spawn_native` | `fun` | [`std.system.os.darwin.shared.spawn`](darwin/shared.md#spawn) | the kernel takes paths and arguments as bytes, so the native-unit spawns are the spawns themselves |
 | `spawn_in_native` | `fun` | [`std.system.os.darwin.shared.spawn_in`](darwin/shared.md#spawn_in) | create a child process running the given program from `cwd` |
 | `spawn_redirected_native` | `fun` | [`std.system.os.darwin.shared.spawn_redirected`](darwin/shared.md#spawn_redirected) | spawn a child with its standard streams bound to caller-supplied descriptors |
 | `spawn_redirected_in_native` | `fun` | [`std.system.os.darwin.shared.spawn_redirected_in`](darwin/shared.md#spawn_redirected_in) | spawn a child with redirected streams and an explicit working directory |
 | `spawn_redirected_in_grouped_native` | `fun` | [`std.system.os.darwin.shared.spawn_redirected_in_grouped`](darwin/shared.md#spawn_redirected_in_grouped) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new process group |
 | `spawn_redirected_in_detached_native` | `fun` | [`std.system.os.darwin.shared.spawn_redirected_in_detached`](darwin/shared.md#spawn_redirected_in_detached) | spawn a child with redirected streams and an explicit working directory, placed as the leader of its own new session with no controlling terminal |
+| `spawn_redirected_in_foreground_native` | `fun` | [`std.system.os.darwin.shared.spawn_redirected_in_foreground`](darwin/shared.md#spawn_redirected_in_foreground) | spawn a child as spawn_redirected_in_grouped does, with its group given the terminal this process's group has |
+| `spawn_native_with` | `fun` | [`std.system.os.darwin.shared.spawn_with`](darwin/shared.md#spawn_with) | spawn a child with redirected streams, working directory, and explicit placement |
+| `spawn_command_line` | `fun` | [`std.system.os.darwin.shared.spawn_command_line`](darwin/shared.md#spawn_command_line) | a program takes an argument array here and no command line, so this always fails |
+| `spawn_command_line_with` | `fun` | [`std.system.os.darwin.shared.spawn_command_line_with`](darwin/shared.md#spawn_command_line_with) | a program takes an argument array here and no command line, so this always fails |
 | `getpid` | `fun` | [`std.system.os.darwin.shared.getpid`](darwin/shared.md#getpid) | return the current process ID |
-| `pipe` | `fun` | [`std.system.os.darwin.aarch64.pipe`](darwin/aarch64.md#pipe) or [`std.system.os.darwin.x86_64.pipe`](darwin/x86_64.md#pipe) | create a unidirectional pipe |
+| `pipe` | `fun` | [`std.system.os.darwin.shared.pipe`](darwin/shared.md#pipe) | create a unidirectional pipe, both ends close-on-exec (see set_inheritable) unless an end takes a standard stream's number (see keep_stream) |
+| `set_inheritable` | `fun` | [`std.system.os.darwin.shared.set_inheritable`](darwin/shared.md#set_inheritable) | choose whether a descriptor stays open across exec |
 | `ignore_sigpipe` | `fun` | [`std.system.os.darwin.shared.ignore_sigpipe`](darwin/shared.md#ignore_sigpipe) | ignore SIGPIPE for this process |
+| `SignalAction` | `rec` | [`std.system.os.darwin.shared.SignalAction`](darwin/shared.md#signalaction) | one signal's whole disposition, in libSystem's layout |
+| `signal_install` | `fun` | [`std.system.os.darwin.shared.signal_install`](darwin/shared.md#signal_install) | set the process's disposition of a signal |
+| `signal_restore` | `fun` | [`std.system.os.darwin.shared.signal_restore`](darwin/shared.md#signal_restore) | put back a disposition signal_install returned |
+| `signal_ignored` | `fun` | [`std.system.os.darwin.shared.signal_ignored`](darwin/shared.md#signal_ignored) | whether the process ignores a signal, as one a parent started ignoring it does |
+| `console_watch` | `fun` | [`std.system.os.darwin.shared.console_watch`](darwin/shared.md#console_watch) | darwin has no console events |
+| `console_unwatch` | `fun` | [`std.system.os.darwin.shared.console_unwatch`](darwin/shared.md#console_unwatch) | darwin has no console events |
 | `sleep` | `fun` | [`std.system.os.darwin.shared.sleep`](darwin/shared.md#sleep) | suspend execution for the given number of nanoseconds |
 | `cpu_count` | `fun` | [`std.system.os.darwin.shared.cpu_count`](darwin/shared.md#cpu_count) | the currently active processor count reads hw.activecpu, with a minimum of one if the query fails |
 | `cpu_features` | `fun` | [`std.system.os.darwin.shared.cpu_features`](darwin/shared.md#cpu_features) | the running processor's instruction-set extensions |
@@ -188,20 +210,26 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `getenv_native` | `fun` | [`std.system.os.darwin.shared.getenv`](darwin/shared.md#getenv) | the environment is the bytes the kernel passed, so its native reads are the reads themselves |
 | `environ_native` | `fun` | [`std.system.os.darwin.shared.environ`](darwin/shared.md#environ) | pointer to the environment captured by the runtime at program start (null-terminated array of "NAME=value" strings) |
 | `temp_dir` | `fun` | [`std.system.os.darwin.shared.temp_dir`](darwin/shared.md#temp_dir) | the directory designated for temporary files: $TMPDIR, else "/tmp" |
+| `temp_dir_native` | `fun` | [`std.system.os.darwin.shared.temp_dir`](darwin/shared.md#temp_dir) | the directory designated for temporary files: $TMPDIR, else "/tmp" |
+| `environment_name_compare` | `fun` | [`std.system.os.darwin.shared.environment_name_compare`](darwin/shared.md#environment_name_compare) | compare complete variable names, byte by byte |
+| `environment_name_compare_native` | `fun` | [`std.system.os.darwin.shared.environment_name_compare_native`](darwin/shared.md#environment_name_compare_native) | environment_name_compare for names given by length, a name's bytes being its native units |
+| `known_folder` | `fun` | [`std.system.os.darwin.shared.known_folder`](darwin/shared.md#known_folder) | this host registers no folders by id, so naming one always fails |
 | `fork` | `fun` | [`std.system.os.darwin.shared.fork`](darwin/shared.md#fork) | create a child process by duplicating the caller |
 | `vfork` | `fun` | [`std.system.os.darwin.shared.vfork`](darwin/shared.md#vfork) | create a child process |
-| `exec` | `fun` | [`std.system.os.darwin.shared.exec`](darwin/shared.md#exec) | replace the calling process image; returns only on failure |
+| `exec` | `fun` | [`std.system.os.darwin.shared.exec`](darwin/shared.md#exec) | replace the calling process image |
 | `wait` | `fun` | [`std.system.os.darwin.shared.wait`](darwin/shared.md#wait) | failures and no-event results leave the caller's status unchanged |
 | `wait_pid` | `fun` | [`std.system.os.darwin.shared.wait_pid`](darwin/shared.md#wait_pid) | wait for a child to change state, as wait does without resource usage |
 | `ProcessStatus` | `rec` | [`std.system.os.shared.ProcessStatus`](shared.md#processstatus) | one observed change in a child's state |
 | `FileLimit` | `rec` | [`std.system.os.shared.FileLimit`](shared.md#filelimit) | the open-file limit |
 | `MemoryLimit` | `rec` | [`std.system.os.shared.MemoryLimit`](shared.md#memorylimit) | the locked-memory limit in bytes |
+| `MemoryStatus` | `rec` | [`std.system.os.shared.MemoryStatus`](shared.md#memorystatus) | how much memory a process may use, in bytes |
 | `LIMIT_UNLIMITED` | `val` | [`std.system.os.shared.LIMIT_UNLIMITED`](shared.md#constants) | a limit with no bound |
 | `open_file_limit` | `fun` | [`std.system.os.darwin.shared.open_file_limit`](darwin/shared.md#open_file_limit) | read this process's open-file limit |
 | `set_open_file_limit` | `fun` | [`std.system.os.darwin.shared.set_open_file_limit`](darwin/shared.md#set_open_file_limit) | set this process's open-file limit |
 | `locked_memory_limit` | `fun` | [`std.system.os.darwin.shared.locked_memory_limit`](darwin/shared.md#locked_memory_limit) | read this process's locked-memory limit in bytes |
+| `memory_status` | `fun` | [`std.system.os.darwin.shared.memory_status`](darwin/shared.md#memory_status) | read how much memory this process may use |
 | `ProcessWaitError` | `rec` | [`std.system.os.shared.ProcessWaitError`](shared.md#processwaiterror) | why a process wait or the release of a child's handle failed |
-| `WaitResult` | `rec` | [`std.system.os.shared.WaitResult`](shared.md#waitresult) | pid is positive for an observation, zero for no event or an error |
+| `WaitResult` | `rec` | [`std.system.os.shared.WaitResult`](shared.md#waitresult) | what a wait for a child came to |
 | `PROCESS_OP_WAIT` | `val` | [`std.system.os.shared.PROCESS_OP_WAIT`](shared.md#constants) |  |
 | `PROCESS_OP_STATUS` | `val` | [`std.system.os.shared.PROCESS_OP_STATUS`](shared.md#constants) |  |
 | `PROCESS_OP_CLOSE` | `val` | [`std.system.os.shared.PROCESS_OP_CLOSE`](shared.md#constants) |  |
@@ -225,7 +253,7 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `SO_KEEPALIVE` | `val` | [`std.system.os.darwin.shared.SO_KEEPALIVE`](darwin/shared.md#constants) |  |
 | `SO_SNDBUF` | `val` | [`std.system.os.darwin.shared.SO_SNDBUF`](darwin/shared.md#constants) |  |
 | `SO_RCVBUF` | `val` | [`std.system.os.darwin.shared.SO_RCVBUF`](darwin/shared.md#constants) |  |
-| `SO_LINGER` | `val` | [`std.system.os.darwin.shared.SO_LINGER`](darwin/shared.md#constants) |  |
+| `SO_LINGER` | `val` | [`std.system.os.darwin.shared.SO_LINGER`](darwin/shared.md#constants) | the header's SO_LINGER_SEC |
 | `SO_RCVTIMEO` | `val` | [`std.system.os.darwin.shared.SO_RCVTIMEO`](darwin/shared.md#constants) |  |
 | `IPPROTO_IP` | `val` | [`std.system.os.darwin.shared.IPPROTO_IP`](darwin/shared.md#constants) |  |
 | `IPPROTO_TCP` | `val` | [`std.system.os.darwin.shared.IPPROTO_TCP`](darwin/shared.md#constants) |  |
@@ -245,6 +273,7 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `SOCKADDR_IN6_SIZE` | `val` | [`std.system.os.darwin.shared.SOCKADDR_IN6_SIZE`](darwin/shared.md#constants) |  |
 | `SOCKADDR_STORAGE_SIZE` | `val` | [`std.system.os.darwin.shared.SOCKADDR_STORAGE_SIZE`](darwin/shared.md#constants) |  |
 | `sock_send` | `fun` | [`std.system.os.darwin.shared.sock_send`](darwin/shared.md#sock_send) | send bytes on a connected socket through write |
+| `sock_send_file` | `fun` | [`std.system.os.darwin.shared.sock_send_file`](darwin/shared.md#sock_send_file) | send part of a file on a connected socket without reading or moving the file's own offset |
 | `sock_recv` | `fun` | [`std.system.os.darwin.shared.sock_recv`](darwin/shared.md#sock_recv) | raw native read semantics do not safely discard ancillary descriptor rights |
 | `local_stream_recv` | `fun` | [`std.system.os.darwin.shared.local_stream_recv`](darwin/shared.md#local_stream_recv) | exclusively borrow the receive queue through peek and consume, including all aliases |
 | `IoVector` | `rec` | [`std.system.os.shared.IoVector`](shared.md#iovector) | one buffer of a gather write, laid out as struct iovec on linux and darwin and as wasi's ciovec |
@@ -257,11 +286,11 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `CONNECT_PENDING` | `val` | [`std.system.os.darwin.shared.CONNECT_PENDING`](darwin/shared.md#constants) | what sock_connect_begin and sock_connect_poll return while the connect is in flight |
 | `sock_close` | `fun` | [`std.system.os.darwin.shared.sock_close`](darwin/shared.md#sock_close) | close a socket |
 | `sock_create` | `fun` | [`std.system.os.darwin.shared.sock_create`](darwin/shared.md#sock_create) | create a blocking, close-on-exec socket |
-| `sock_create_flags` | `fun` | [`std.system.os.darwin.shared.sock_create_flags`](darwin/shared.md#sock_create_flags) | create a socket with chosen blocking and inheritance |
+| `sock_create_flags` | `fun` | [`std.system.os.darwin.shared.sock_create_flags`](darwin/shared.md#sock_create_flags) | create a socket with chosen blocking and inheritance, whose sends raise no SIGPIPE |
 | `sock_bind` | `fun` | [`std.system.os.darwin.shared.sock_bind`](darwin/shared.md#sock_bind) | bind a socket to a local address |
 | `sock_listen` | `fun` | [`std.system.os.darwin.shared.sock_listen`](darwin/shared.md#sock_listen) | mark a socket as accepting connections |
 | `sock_accept` | `fun` | [`std.system.os.darwin.shared.sock_accept`](darwin/shared.md#sock_accept) | accept a connection as a blocking, close-on-exec socket |
-| `sock_accept_flags` | `fun` | [`std.system.os.darwin.shared.sock_accept_flags`](darwin/shared.md#sock_accept_flags) | accept a connection with chosen blocking and inheritance |
+| `sock_accept_flags` | `fun` | [`std.system.os.darwin.shared.sock_accept_flags`](darwin/shared.md#sock_accept_flags) | accept a connection with chosen blocking and inheritance, as a socket whose sends raise no SIGPIPE |
 | `sock_connect` | `fun` | [`std.system.os.darwin.shared.sock_connect`](darwin/shared.md#sock_connect) | connect a socket to a peer |
 | `sock_sendto` | `fun` | [`std.system.os.darwin.shared.sock_sendto`](darwin/shared.md#sock_sendto) | send bytes to an address |
 | `sock_recvfrom` | `fun` | [`std.system.os.darwin.shared.sock_recvfrom`](darwin/shared.md#sock_recvfrom) | receive bytes with the sender's address |
@@ -269,15 +298,16 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `sock_shutdown` | `fun` | [`std.system.os.darwin.shared.sock_shutdown`](darwin/shared.md#sock_shutdown) | shut down one or both directions of a socket |
 | `sock_setopt` | `fun` | [`std.system.os.darwin.shared.sock_setopt`](darwin/shared.md#sock_setopt) | set a socket option |
 | `sock_getopt` | `fun` | [`std.system.os.darwin.shared.sock_getopt`](darwin/shared.md#sock_getopt) | read a socket option |
+| `sock_unacknowledged` | `fun` | [`std.system.os.darwin.shared.sock_unacknowledged`](darwin/shared.md#sock_unacknowledged) | how many of the bytes a TCP socket has taken its peer has yet to acknowledge, whether they have been sent or not |
 | `sock_local_addr` | `fun` | [`std.system.os.darwin.shared.sock_local_addr`](darwin/shared.md#sock_local_addr) | read a socket's local address |
 | `sock_remote_addr` | `fun` | [`std.system.os.darwin.shared.sock_remote_addr`](darwin/shared.md#sock_remote_addr) | read a connected socket's peer address |
 | `sock_inheritable` | `fun` | [`std.system.os.darwin.shared.sock_inheritable`](darwin/shared.md#sock_inheritable) | whether a child process would inherit a socket |
-| `IoCompletion` | `rec` | [`std.system.os.darwin.shared.IoCompletion`](darwin/shared.md#iocompletion) | context is opaque to the OS and zero is reserved for the runtime wake source source: the id of the source that registered the context, 0 for a wake |
-| `IO_EVENT_READ` | `val` | [`std.system.os.darwin.shared.IO_EVENT_READ`](darwin/shared.md#constants) |  |
-| `IO_EVENT_WRITE` | `val` | [`std.system.os.darwin.shared.IO_EVENT_WRITE`](darwin/shared.md#constants) |  |
-| `IO_EVENT_ERROR` | `val` | [`std.system.os.darwin.shared.IO_EVENT_ERROR`](darwin/shared.md#constants) |  |
-| `IO_EVENT_HANGUP` | `val` | [`std.system.os.darwin.shared.IO_EVENT_HANGUP`](darwin/shared.md#constants) |  |
-| `IO_EVENT_WAKE` | `val` | [`std.system.os.darwin.shared.IO_EVENT_WAKE`](darwin/shared.md#constants) |  |
+| `IoCompletion` | `rec` | [`std.system.os.shared.IoCompletion`](shared.md#iocompletion) | one completion a poll collected |
+| `IO_EVENT_READ` | `val` | [`std.system.os.shared.IO_EVENT_READ`](shared.md#constants) | what a completion reports, as bits |
+| `IO_EVENT_WRITE` | `val` | [`std.system.os.shared.IO_EVENT_WRITE`](shared.md#constants) |  |
+| `IO_EVENT_ERROR` | `val` | [`std.system.os.shared.IO_EVENT_ERROR`](shared.md#constants) |  |
+| `IO_EVENT_HANGUP` | `val` | [`std.system.os.shared.IO_EVENT_HANGUP`](shared.md#constants) |  |
+| `IO_EVENT_WAKE` | `val` | [`std.system.os.shared.IO_EVENT_WAKE`](shared.md#constants) |  |
 | `io_queue_create` | `fun` | [`std.system.os.darwin.shared.io_queue_create`](darwin/shared.md#io_queue_create) | open a close-on-exec kqueue for queue, with the user event io_queue_wake posts already registered |
 | `io_queue_wait` | `fun` | [`std.system.os.darwin.shared.io_queue_wait`](darwin/shared.md#io_queue_wait) | wait up to timeout_ms for one completion and discard it |
 | `io_queue_watch` | `fun` | [`std.system.os.darwin.shared.io_queue_watch`](darwin/shared.md#io_queue_watch) | register one-shot readiness interest in a descriptor |
@@ -309,6 +339,7 @@ Source: [`src/system/os/darwin.mach`](../../../../src/system/os/darwin.mach)
 | `thread_wait` | `fun` | [`std.system.os.darwin.shared.thread_wait`](darwin/shared.md#thread_wait) | block until the value at addr changes from expected |
 | `thread_wait_until` | `fun` | [`std.system.os.darwin.shared.thread_wait_until`](darwin/shared.md#thread_wait_until) | block until the word changes or an absolute monotonic deadline is reached |
 | `thread_wake` | `fun` | [`std.system.os.darwin.shared.thread_wake`](darwin/shared.md#thread_wake) | wake threads blocked in thread_wait on addr |
+| `thread_wake_all` | `fun` | [`std.system.os.darwin.shared.thread_wake_all`](darwin/shared.md#thread_wake_all) | wake every thread blocked in thread_wait on addr, which thread_wake already does |
 | `thread_block` | `fun` | [`std.system.os.darwin.shared.thread_block`](darwin/shared.md#thread_block) | the calling thread's block, read from its pthread TSD without a system call |
 | `thread_block_enter` | `fun` | [`std.system.os.darwin.shared.thread_block_enter`](darwin/shared.md#thread_block_enter) | install block as the calling thread's |
 | `thread_exit_arm` | `fun` | [`std.system.os.darwin.shared.thread_exit_arm`](darwin/shared.md#thread_exit_arm) | run f(arg) when the calling thread ends, through a pthread key destructor |

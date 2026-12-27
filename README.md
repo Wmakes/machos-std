@@ -2,7 +2,7 @@
 
 The MachOS-support fork of [Briar Systems' Mach standard library](https://github.com/briar-systems/mach-std), maintained for [MachOS](https://github.com/Wmakes/MachOS).
 
-This fork follows upstream std **10.5.0** and requires Mach **7.7 or later**.
+This fork follows upstream std **11.16.0** and requires Mach **8.23.0 or later**.
 MachOS-specific development is on `main`. Mach 6 projects must remain pinned
 to the older fork revision until migrated.
 
@@ -21,6 +21,8 @@ Or with the dependency manager:
 ```bash
 mach dep add . std --git https://github.com/Wmakes/machos-std.git --ref branch/main
 ```
+
+The dependency manager pins the selected commit.
 
 ## Support
 
@@ -47,12 +49,12 @@ DNS configuration comes from `/proc/net/resolv.conf`.
 Native guarantees depend on the kernel and filesystem. Local sockets, thread
 priorities, page locking and advisory file locks are currently unsupported;
 file mappings are private and cannot promise writeback. Secret storage requires
-explicit `std.memory.secret.accept_unlocked()`. Publication capabilities are
+the unlocked allocation API. Publication capabilities are
 queried from the kernel. Static TLS supports alignments through 4096 bytes.
 The focused guest integration checks pass, but the complete upstream guest suite
 still has failures and timeouts; this port does not claim full suite conformance.
 
-std 10.x requires mach 7. It is tested on linux (x86_64, aarch64, riscv64), darwin (x86_64, aarch64) and windows (x86_64), and builds for linux riscv32, windows aarch64 and wasm32-wasi preview 1, where a program runs under wasmtime. Its OS-free core also builds for freestanding targets, freestanding wasm32 among them, where `std.allocator.heap.linear_source` grows the module's linear memory, and for uefi targets, and on uefi (x86_64, aarch64) `std.runtime` enters the image and `std.system.uefi` lays out the firmware's tables.
+`[project].mach` in a release's [mach.toml](./mach.toml) is the range of compilers it builds with. std is tested on linux (x86_64, aarch64, riscv64), darwin (x86_64, aarch64) and windows (x86_64), and builds for linux riscv32, windows aarch64 and wasm32-wasi preview 1, where a program runs under wasmtime. Its OS-free core also builds for freestanding targets, freestanding wasm32 among them, where `std.allocator.heap.linear_source` grows the module's linear memory, and for uefi targets, and on uefi (x86_64, aarch64) `std.runtime` enters the image and `std.system.uefi` lays out the firmware's tables.
 
 std follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). See the [changelog](./CHANGELOG.md).
 
@@ -80,7 +82,7 @@ std 5.3.0 is the release that raised the question: #793 changed the backend `can
 
 ## Documentation
 
-- API documentation lives in the module doc comments under [src](./src). Run `mach doc` to render it.
+- [doc/std](./doc/std/README.md): the API reference, which `mach doc .` writes from the doc comments under [src](./src).
 - [CHANGELOG.md](./CHANGELOG.md): release changes.
 - [MIGRATION.md](./MIGRATION.md): upgrading across major versions.
 - [OS-CONTRACT.md](./OS-CONTRACT.md): the `std.system.os` primitive contract.

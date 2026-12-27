@@ -2,7 +2,7 @@
 
 # std.log.record
 
-typed structured log records and deterministic logfmt encoding
+typed structured log records, encoded deterministically as logfmt or JSON
 
 Source: [`src/log/record.mach`](../../../src/log/record.mach)
 
@@ -10,18 +10,19 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.io.error`](../io/e
 
 | Type | | |
 | :--- | :--- | :--- |
-| [`Level`](#level) | `def` |  |
-| [`Precision`](#precision) | `def` |  |
-| [`ClockOwnership`](#clockownership) | `def` |  |
+| [`Format`](#format) | `def` | how a record is written, always on one line |
+| [`Level`](#level) | `def` | severity, OFF above every level a record logs at |
+| [`Precision`](#precision) | `def` | how finely a timestamp is written |
+| [`ClockOwnership`](#clockownership) | `def` | whether a clock holds a context |
 | [`NowFun`](#nowfun) | `def` | a clock source samples the current time or reports why it could not |
 | [`ClockError`](#clockerror) | `tag` | every way a sample can fail |
 | [`Sample`](#sample) | `def` | the outcome of one sample, normalized to the clock's precision |
 | [`Clock`](#clock) | `rec` | the clock context is borrowed and must outlive every logger using it |
-| [`FieldKind`](#fieldkind) | `def` |  |
+| [`FieldKind`](#fieldkind) | `def` | which member of a field's value is set |
 | [`Bytes`](#bytes) | `rec` | a borrowed run of bytes |
 | [`Field`](#field) | `rec` | keys and borrowed string or byte values must outlive record encoding |
 | [`Record`](#record) | `rec` | the timestamp is owned by value while message and fields are borrowed |
-| [`OversizePolicy`](#oversizepolicy) | `def` |  |
+| [`OversizePolicy`](#oversizepolicy) | `def` | what encode does with a record past its limit |
 | [`EncodeError`](#encodeerror) | `tag` | every way an encoding can fail; nothing is emitted on any of them |
 | [`EncodeStatus`](#encodestatus) | `tag` | the outcome of one encoding |
 | [`Encoded`](#encoded) | `rec` | len is the bytes emitted; required is the full record's size whenever the record was valid enough to measure, zero otherwise |
@@ -40,8 +41,10 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.io.error`](../io/e
 | [`field_string`](#field_string) | a field carrying a terminated string, rendered quoted |
 | [`field_text`](#field_text) | borrowed text with an explicit length, for a view that carries no terminator |
 | [`field_error`](#field_error) | a field carrying an io error |
-| [`level_name`](#level_name) | the name a level renders as in a record |
-| [`encode`](#encode) | encode one record into caller-owned storage |
+| [`level_name`](#level_name) | the name a level renders as in a logfmt record |
+| [`encode`](#encode) | encode one record as logfmt into caller-owned storage, as encode_as does |
+| [`min_truncated`](#min_truncated) | the least limit a record can be truncated to |
+| [`encode_as`](#encode_as) | encode one record into caller-owned storage |
 
 ---
 
@@ -49,8 +52,11 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.io.error`](../io/e
 
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
-| `MAX_RECORD_BYTES` | `usize` | `8192` |  |
-| `MIN_TRUNCATED_BYTES` | `usize` | `15` |  |
+| `MAX_RECORD_BYTES` | `usize` | `8192` | the longest line a logger writes with no memory given to it |
+| `MIN_TRUNCATED_BYTES` | `usize` | `15` | the least line limit encode takes to truncate, for each format |
+| `MIN_TRUNCATED_JSON_BYTES` | `usize` | `19` |  |
+| `FORMAT_LOGFMT` | `Format` | `0` | pairs of `key=value` |
+| `FORMAT_JSON` | `Format` | `1` | one object, with the level in lowercase and bytes that are not UTF-8 replaced |
 | `DEBUG` | `Level` | `0` |  |
 | `INFO` | `Level` | `1` |  |
 | `WARN` | `Level` | `2` |  |
@@ -74,11 +80,21 @@ Uses types from [`std.chrono.time`](../chrono/time.md), [`std.io.error`](../io/e
 
 ## Types
 
+### Format
+
+```mach
+pub def Format: u8
+```
+
+how a record is written, always on one line
+
 ### Level
 
 ```mach
 pub def Level: u8
 ```
+
+severity, OFF above every level a record logs at
 
 ### Precision
 
@@ -86,11 +102,15 @@ pub def Level: u8
 pub def Precision: u8
 ```
 
+how finely a timestamp is written
+
 ### ClockOwnership
 
 ```mach
 pub def ClockOwnership: u8
 ```
+
+whether a clock holds a context
 
 ### NowFun
 
@@ -137,11 +157,20 @@ pub rec Clock {
 
 the clock context is borrowed and must outlive every logger using it
 
+| Field | Type | |
+| :--- | :--- | :--- |
+| `ctx` | `ptr` | caller context, borrowed or nil |
+| `fn_now` | `NowFun` | reads the clock |
+| `precision` | `Precision` | how finely it reads |
+| `ownership` | `ClockOwnership` | whether ctx is borrowed |
+
 ### FieldKind
 
 ```mach
 pub def FieldKind: u8
 ```
+
+which member of a field's value is set
 
 ### Bytes
 
@@ -179,6 +208,12 @@ pub rec Field {
 
 keys and borrowed string or byte values must outlive record encoding
 
+| Field | Type | |
+| :--- | :--- | :--- |
+| `key` | `str` | the field key, borrowed |
+| `kind` | `FieldKind` | which member of value holds it |
+| `value` | `uni { i64_value: i64; u64_value: u64; bool_value: bool; bytes_value: Bytes; string_value: str; error_value: std.io.error.Error; text_value: Bytes; }` | the typed value |
+
 ### Record
 
 ```mach
@@ -194,11 +229,22 @@ pub rec Record {
 
 the timestamp is owned by value while message and fields are borrowed
 
+| Field | Type | |
+| :--- | :--- | :--- |
+| `timestamp` | `Time` | when it was logged |
+| `precision` | `Precision` | the timestamp's precision |
+| `level` | `Level` | severity |
+| `message` | `str` | the message, borrowed |
+| `fields` | `*Field` | the fields, borrowed |
+| `field_count` | `usize` | how many fields |
+
 ### OversizePolicy
 
 ```mach
 pub def OversizePolicy: u8
 ```
+
+what encode does with a record past its limit
 
 ### EncodeError
 
@@ -216,7 +262,7 @@ every way an encoding can fail; nothing is emitted on any of them
 | :--- | :--- | :--- |
 | `invalid` |  | the record, policy, limit or buffer arguments are not encodable |
 | `buffer` | `usize` | the caller's buffer cannot hold the encoding; payload is the bytes the full record needs |
-| `limit` |  | the truncation limit is below MIN_TRUNCATED_BYTES |
+| `limit` |  | the truncation limit is below the least its format takes |
 
 ### EncodeStatus
 
@@ -250,6 +296,12 @@ pub rec Encoded {
 
 len is the bytes emitted; required is the full record's size whenever the
 record was valid enough to measure, zero otherwise
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `status` | `EncodeStatus` | what the encoding did |
+| `len` | `usize` | bytes emitted |
+| `required` | `usize` | size of the full record, zero when it could not be measured |
 
 ## Functions
 
@@ -303,6 +355,11 @@ pub fun clock_now(c: *Clock) Sample
 ```
 
 sample the clock; a failed clock is never zero time
+
+| Parameter | |
+| :--- | :--- |
+| `c` | the clock to read |
+| **returns** | the sample, or that the clock failed |
 
 ### record_at
 
@@ -401,6 +458,13 @@ pub fun field_text(key: str, data: *u8, len: usize) Field
 
 borrowed text with an explicit length, for a view that carries no terminator
 
+| Parameter | |
+| :--- | :--- |
+| `key` | the field key, borrowed until the record is encoded |
+| `data` | the text, borrowed likewise |
+| `len` | its length in bytes |
+| **returns** | the field |
+
 ### field_error
 
 ```mach
@@ -413,7 +477,7 @@ a field carrying an io error
 | :--- | :--- |
 | `key` | the field key, borrowed until the record is encoded |
 | `value` | the error, copied into the field |
-| **returns** | the field |
+| **returns** | the field, which encodes as \<key>.kind, \<key>.code, \<key>.operation and, where the host can translate the code, \<key>.message |
 
 ### level_name
 
@@ -421,7 +485,7 @@ a field carrying an io error
 pub fun level_name(level: Level) str
 ```
 
-the name a level renders as in a record
+the name a level renders as in a logfmt record
 
 | Parameter | |
 | :--- | :--- |
@@ -434,8 +498,48 @@ the name a level renders as in a record
 pub fun encode(record: *Record, data: *u8, cap: usize, limit: usize, policy: OversizePolicy) Encoded
 ```
 
+encode one record as logfmt into caller-owned storage, as encode_as does
+
+| Parameter | |
+| :--- | :--- |
+| `record` | the record to encode |
+| `data` | receives the line |
+| `cap` | capacity of data |
+| `limit` | the most bytes a line may take |
+| `policy` | what to do with a longer record |
+| **returns** | the outcome, the bytes written and the size required |
+
+### min_truncated
+
+```mach
+pub fun min_truncated(format: Format) usize
+```
+
+the least limit a record can be truncated to
+
+| Parameter | |
+| :--- | :--- |
+| `format` | how the line is written |
+| **returns** | the bytes a line of the truncated key alone takes |
+
+### encode_as
+
+```mach
+pub fun encode_as(record: *Record, format: Format, data: *u8, cap: usize, limit: usize, policy: OversizePolicy) Encoded
+```
+
 encode one record into caller-owned storage
 
-reject emits no bytes. truncate retains whole leading tokens and appends
-truncated=true, so the result remains a complete logfmt line.
+reject emits no bytes. truncate retains whole leading tokens and appends a
+truncated key that is true, so the result remains a complete line.
+
+| Parameter | |
+| :--- | :--- |
+| `record` | the record to encode |
+| `format` | how the line is written |
+| `data` | receives the line. past the bytes written its contents are unspecified, all of it when none are |
+| `cap` | capacity of data |
+| `limit` | the most bytes a line may take |
+| `policy` | what to do with a longer record |
+| **returns** | the outcome, the bytes written and the size required |
 
